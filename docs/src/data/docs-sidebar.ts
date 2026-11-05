@@ -77,6 +77,7 @@ export const sidebar: SidebarItem[] = [
       { type: 'doc', slug: 'connectors/google_drive', label: 'Google Drive' },
       { type: 'doc', slug: 'connectors/iggy', label: 'Iggy' },
       { type: 'doc', slug: 'connectors/kafka', label: 'Kafka' },
+      { type: 'doc', slug: 'connectors/ladybug', label: 'LadybugDB' },
       { type: 'doc', slug: 'connectors/lancedb', label: 'LanceDB' },
       { type: 'doc', slug: 'connectors/localfs', label: 'Local filesystem' },
       { type: 'doc', slug: 'connectors/neo4j', label: 'Neo4j' },
