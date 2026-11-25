@@ -306,11 +306,17 @@ class _LiveDirItems:
         self._walker = walker
         self._resolved_root = walker._root_path.resolve()
         self._watch_guard = SingleWatcherGuard("localfs live directory")
+        # Set once a watch's initial scan has walked the root: a root removed
+        # after that scans as empty (its files' outputs go), where a root
+        # missing at the start of the watch is still an error.
+        self._past_initial_scan = False
 
     def __aiter__(self) -> AsyncIterator[tuple[str, File]]:
         return self._aiter_impl()
 
     async def _aiter_impl(self) -> AsyncIterator[tuple[str, File]]:
+        if self._past_initial_scan and not self._resolved_root.is_dir():
+            return
         async for pair in self._walker._items_iter():
             yield pair
 
@@ -329,16 +335,23 @@ class _LiveDirItems:
 
         walker = self._walker
         with self._watch_guard:
-            await DirWatch(
-                subscriber,
-                root=walker._root_path,
-                root_resolved=self._resolved_root,
-                recursive=walker._recursive,
-                is_file_included=self._is_file_included,
-                rescan_interval=walker._rescan_interval,
-                debounce=walker._debounce,
-                debounce_max_wait=walker._debounce_max_wait,
-            ).run()
+            try:
+                await DirWatch(
+                    subscriber,
+                    root=walker._root_path,
+                    root_resolved=self._resolved_root,
+                    recursive=walker._recursive,
+                    is_file_included=self._is_file_included,
+                    rescan_interval=walker._rescan_interval,
+                    debounce=walker._debounce,
+                    debounce_max_wait=walker._debounce_max_wait,
+                    on_initial_scan=self._mark_past_initial_scan,
+                ).run()
+            finally:
+                self._past_initial_scan = False
+
+    def _mark_past_initial_scan(self) -> None:
+        self._past_initial_scan = True
 
 
 def walk_dir(
