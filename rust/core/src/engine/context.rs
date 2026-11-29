@@ -341,6 +341,87 @@ pub(crate) fn decode_data_deps(entries: Vec<db_schema::DataDepEntry<'_>>) -> Vec
         .collect()
 }
 
+/// A stored data-dependency record as one validation sees it: its kind, its
+/// key and the state it was recorded with. Two probes that hold this identity
+/// ask the validator the same question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DataDepIdentity {
+    pub kind_fp: Fingerprint,
+    pub key_fp: Fingerprint,
+    pub state_fp: Fingerprint,
+}
+
+impl DataDepRecord {
+    pub fn identity(&self) -> DataDepIdentity {
+        DataDepIdentity {
+            kind_fp: self.kind_fp,
+            key_fp: self.key_fp,
+            state_fp: self.state_fp,
+        }
+    }
+}
+
+/// What a validator answered for one record identity.
+#[derive(Clone, Debug)]
+pub struct DataDepVerdict {
+    pub memo_valid: bool,
+    /// The state the validator returned, serialized, when it differs from the
+    /// record's; `None` when it is unchanged.
+    pub new_state: Option<bytes::Bytes>,
+}
+
+impl DataDepVerdict {
+    /// The record as this verdict leaves it: as stored, or with the new state.
+    pub fn apply(&self, record: DataDepRecord) -> DataDepRecord {
+        match &self.new_state {
+            None => record,
+            Some(state) => DataDepRecord {
+                state_fp: Fingerprint::from_bytes(state),
+                state: state.clone(),
+                ..record
+            },
+        }
+    }
+}
+
+/// The verdicts of the data-dependency records validated in one operation, by
+/// record identity. Every context of the operation shares one (see
+/// [`ComponentProcessorContext::data_dep_verdicts`]), so a record a probe
+/// validated is not validated again by a later probe in the same operation:
+/// a component's probe and then, when its body re-runs, the probe of a
+/// memoized function beneath it that recorded the same read, or each level
+/// of a chain of flagged ancestors.
+///
+/// An operation acts on the first verdict recorded for an identity. A source
+/// that changes after it is seen by the next operation, which validates the
+/// stored records afresh. Probes of one identity that run concurrently may
+/// each call the validator; [`record`](Self::record) then hands every one the
+/// first verdict, so they still agree. Nothing here persists: the cache lives
+/// as long as the operation's contexts.
+#[derive(Debug, Default)]
+pub struct DataDepVerdicts {
+    verdicts: Mutex<HashMap<DataDepIdentity, DataDepVerdict>>,
+}
+
+impl DataDepVerdicts {
+    /// The verdict this operation already holds for `identity`, if any.
+    pub fn get(&self, identity: &DataDepIdentity) -> Option<DataDepVerdict> {
+        self.verdicts.lock().unwrap().get(identity).cloned()
+    }
+
+    /// Record the verdict a validator just returned for `identity`, and return
+    /// the verdict the operation acts on: this one, or the one a concurrent
+    /// probe recorded first.
+    pub fn record(&self, identity: DataDepIdentity, verdict: DataDepVerdict) -> DataDepVerdict {
+        self.verdicts
+            .lock()
+            .unwrap()
+            .entry(identity)
+            .or_insert(verdict)
+            .clone()
+    }
+}
+
 pub struct FnCallMemo<Prof: EngineProfile> {
     pub ret: Prof::FunctionData,
     pub(crate) target_state_paths: Vec<TargetStatePath>,
@@ -838,6 +919,9 @@ pub(crate) struct ComponentDeleteContext<Prof: EngineProfile> {
     ///
     /// See `specs/core/error_handling.md` for the unified principle.
     pub on_error: Option<crate::engine::component::OnError>,
+    /// The preview collector of the run that launched this delete: in a
+    /// preview, the delete plans its actions into it instead of applying them.
+    pub preview_collector: Option<PreviewActionCollector<Prof>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -885,11 +969,22 @@ impl<Prof: EngineProfile> ComponentProcessingAction<Prof> {
     pub fn new_delete(
         providers: rpds::HashTrieMapSync<TargetStatePath, TargetStateProvider<Prof>>,
         on_error: Option<crate::engine::component::OnError>,
+        preview_collector: Option<PreviewActionCollector<Prof>>,
     ) -> Self {
         Self::Delete(ComponentDeleteContext {
             providers,
             on_error,
+            preview_collector,
         })
+    }
+
+    /// The collector of a preview run's actions: a build's, or a delete's that
+    /// the preview launched for a component it no longer mounts.
+    fn preview_collector(&self) -> Option<&PreviewActionCollector<Prof>> {
+        match self {
+            Self::Build(build_ctx) => build_ctx.preview_collector.as_ref(),
+            Self::Delete(delete_ctx) => delete_ctx.preview_collector.as_ref(),
+        }
     }
 }
 
@@ -901,6 +996,8 @@ struct ComponentProcessorContextInner<Prof: EngineProfile> {
     app_store: AppStore,
     /// See [`ComponentProcessorContext::operation_generation`].
     operation_generation: u64,
+    /// See [`ComponentProcessorContext::data_dep_verdicts`].
+    data_dep_verdicts: Arc<DataDepVerdicts>,
 
     /// This run's in-flight token and the lender its children borrow from;
     /// see [`crate::engine::admission`].
@@ -976,19 +1073,14 @@ impl<Prof: EngineProfile> ComponentProcessorContext<Prof> {
         // store, or in a preview one handle whose writes never persist.
         let app_store = match &parent_context {
             Some(parent) => parent.app_store().clone(),
-            None => match &processing_action {
-                ComponentProcessingAction::Build(build_ctx)
-                    if build_ctx.preview_collector.is_some() =>
-                {
-                    component
-                        .app_ctx()
-                        .persisting_app_store()
-                        .discarding_writes()
+            None => {
+                let persisting_app_store = component.app_ctx().persisting_app_store();
+                if processing_action.preview_collector().is_some() {
+                    persisting_app_store.discarding_writes()
+                } else {
+                    persisting_app_store.clone()
                 }
-                ComponentProcessingAction::Build(_) | ComponentProcessingAction::Delete(_) => {
-                    component.app_ctx().persisting_app_store().clone()
-                }
-            },
+            }
         };
         Self::from_parts(
             component,
@@ -1050,6 +1142,10 @@ impl<Prof: EngineProfile> ComponentProcessorContext<Prof> {
             Some(parent) => parent.operation_generation(),
             None => component.app_ctx().next_operation_generation(),
         };
+        let data_dep_verdicts = match &parent_context {
+            Some(parent) => parent.data_dep_verdicts().clone(),
+            None => Arc::default(),
+        };
         Self {
             inner: Arc::new(ComponentProcessorContextInner {
                 component,
@@ -1057,6 +1153,7 @@ impl<Prof: EngineProfile> ComponentProcessorContext<Prof> {
                 processing_action,
                 app_store,
                 operation_generation,
+                data_dep_verdicts,
                 admission,
                 update_refusal,
                 left_out_children: Arc::new(AtomicBool::new(false)),
@@ -1397,13 +1494,20 @@ impl<Prof: EngineProfile> ComponentProcessorContext<Prof> {
         self.inner.operation_generation
     }
 
-    /// The collector of a preview run's actions. Only a build runs as a
-    /// preview: a preview plans no deletes of components.
+    /// The verdicts of the data-dependency records validated so far in this
+    /// context's operation (see [`DataDepVerdicts`]). It follows
+    /// [`operation_generation`](Self::operation_generation): a context without
+    /// a parent starts an empty one, children share their parent's. A preview
+    /// is an operation of its own, so it validates afresh and keeps its
+    /// verdicts to itself.
+    pub fn data_dep_verdicts(&self) -> &Arc<DataDepVerdicts> {
+        &self.inner.data_dep_verdicts
+    }
+
+    /// The collector of a preview run's actions; see
+    /// [`ComponentProcessingAction::preview_collector`].
     pub(crate) fn preview_collector(&self) -> Option<&PreviewActionCollector<Prof>> {
-        match &self.inner.processing_action {
-            ComponentProcessingAction::Build(build_ctx) => build_ctx.preview_collector.as_ref(),
-            ComponentProcessingAction::Delete(_) => None,
-        }
+        self.inner.processing_action.preview_collector()
     }
 
     /// The selector this run is under. A delete has none: it is reached only
@@ -1485,15 +1589,33 @@ impl<Prof: EngineProfile> ComponentProcessorContext<Prof> {
     /// just these keys, and with an empty list it need not read at all. The
     /// run records that it leaves the other keys out, as
     /// [`Self::skips_mount`] records one skip.
+    ///
+    /// With keys to run, the run also declares `path` a directory, as listing
+    /// the source and skipping the other keys would, whether or not the source
+    /// still holds the keys it reads. A selected key that is gone is then
+    /// deleted even where a component used to be at `path`; that component
+    /// stays until a run covers it.
     pub fn mount_each_keys(
         &self,
         fn_ctx: &FnCallContext,
         path: &StablePath,
-    ) -> Option<Vec<StableKey>> {
-        let keys = self.component_selector()?.selected_child_keys(path)?;
+    ) -> Result<Option<Vec<StableKey>>> {
+        let Some(keys) = self
+            .component_selector()
+            .and_then(|selector| selector.selected_child_keys(path))
+        else {
+            return Ok(None);
+        };
         fn_ctx.update(|inner| inner.has_child_components = true);
         self.mark_left_out_children();
-        Some(keys)
+        if !keys.is_empty() {
+            let sub_path = path.as_ref().strip_parent(self.stable_path().as_ref())?;
+            self.update_building_state(|building_state| {
+                building_state.child_path_set.declare_directory(sub_path);
+                Ok(())
+            })?;
+        }
+        Ok(Some(keys))
     }
 
     pub fn live(&self) -> bool {

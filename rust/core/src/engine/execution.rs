@@ -326,7 +326,13 @@ pub(crate) async fn validate_open_descendants<Prof: EngineProfile>(
             };
         if !memo_info.data_deps.is_empty() {
             let records = decode_data_deps(memo_info.data_deps);
-            let validation = Prof::validate_data_deps(host_runtime_ctx, &path, records)?.await?;
+            let validation = Prof::validate_data_deps(
+                host_runtime_ctx,
+                comp_ctx.data_dep_verdicts().clone(),
+                &path,
+                records,
+            )?
+            .await?;
             if !validation.can_reuse {
                 return Ok(OpenDescendantsVerdict::NotReusable(format!(
                     "a data dependency of open descendant {path} no longer validates"
@@ -938,8 +944,8 @@ impl<Prof: EngineProfile> Committer<Prof> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChildDeletes {
     /// The run leaves no child delete owed: the sweep deleted every child it
-    /// found, or found none. A run that sweeps nothing reports it too: a
-    /// preview, which persists nothing, and the delete of a component that
+    /// found (in a preview: planned every child's delete), or found none. A
+    /// run that sweeps nothing reports it too: the delete of a component that
     /// was mounted again, whose own builds sweep its tombstones.
     Done,
     /// A child delete failed, and its tombstone stays under the component.
@@ -1922,16 +1928,17 @@ async fn pre_commit<'tracking, Prof: EngineProfile>(
     // An old owner this update does not run keeps a memo that says it declares
     // the target state: a later update would reuse it, declare nothing, and
     // leave the state to whoever took it. Its memo, and each ancestor's, must
-    // go. An owner the update runs settles it itself, as in a plain update.
-    let preempted_owners_left_out: Vec<StablePath> = selector
-        .map(|selector| {
-            preempted_owner_updates
-                .keys()
-                .filter(|owner| !selector.update_covers(owner))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    // go. Under a selector, being covered does not mean being run: a selected
+    // owner below an ancestor component that is no longer mounted stays whole,
+    // unrun, and this commit cannot tell. So every preempted owner loses its
+    // memo; one that does run writes a new one when it commits, and a plain
+    // update runs every owner, which settles it as usual.
+    let preempted_owner_memos_to_drop: Vec<StablePath> = match selector {
+        Some(selector) if !selector.selects_everything() => {
+            preempted_owner_updates.keys().cloned().collect()
+        }
+        _ => Vec::new(),
+    };
 
     // Provider-generation updates: buffered into the output, applied
     // by `submit()` after the precommit txn commits — so a re-run of this
@@ -1949,7 +1956,7 @@ async fn pre_commit<'tracking, Prof: EngineProfile>(
             self_path: stable_path.clone(),
             new_tracking_info: new_tracking_info_bytes,
             preempted_owner_updates,
-            preempted_owners_left_out,
+            preempted_owner_memos_to_drop,
             segment_names,
         },
     })
@@ -2258,8 +2265,10 @@ pub(crate) async fn submit<Prof: EngineProfile>(
     // handler factory, so the components declaring child target states can
     // preview theirs, and commits into its run's handle, where the run's
     // later reads find the component committed as an update would leave it,
-    // and nothing persists. The commit's Phase 5 deletes of the child
-    // components this run no longer declares are not previewed.
+    // and nothing persists. The commit's Phase 5 GC runs as in an update: the
+    // deletes of the child components this run no longer declares inherit
+    // the preview's collector and store handle, so they plan their actions
+    // into the preview too.
     // Whether the run applies its actions follows its store handle, as
     // whether it persists does: a run whose writes do not persist must not
     // apply its actions either, or LMDB would record states the targets no
@@ -2271,7 +2280,7 @@ pub(crate) async fn submit<Prof: EngineProfile>(
                 "a run that persists nothing reached submit without a preview collector"
             ));
         };
-        let planned: Result<Vec<_>> = async {
+        let planned: Result<(Vec<_>, ChildDeletes)> = async {
             if let Some((child_provider, _)) = actions_by_sinks
                 .values()
                 .find_map(|input| input.pending_children.first())
@@ -2288,14 +2297,14 @@ pub(crate) async fn submit<Prof: EngineProfile>(
             // these target states waits on the staged token as it would there
             // (where the window also spans the sinks' apply).
             let children = build_factory_children(comp_ctx, &actions_by_sinks).await?;
-            Committer::new(comp_ctx, target_states_providers)?
-                .commit_writes(child_existence, fn_memos, user_states, tracking)
+            let child_deletes = Committer::new(comp_ctx, target_states_providers)?
+                .commit(child_existence, fn_memos, user_states, tracking)
                 .await?;
-            Ok(children)
+            Ok((children, child_deletes))
         }
         .await;
-        let children = match planned {
-            Ok(children) => children,
+        let (children, child_deletes) = match planned {
+            Ok(planned) => planned,
             Err(e) => {
                 cleanup_pending_token(comp_ctx, process_token).await;
                 return Err(e);
@@ -2317,7 +2326,7 @@ pub(crate) async fn submit<Prof: EngineProfile>(
         return Ok(SubmitOutput {
             built_target_states_providers,
             touched_previous_states,
-            child_deletes: ChildDeletes::Done,
+            child_deletes,
         });
     }
 
