@@ -2228,6 +2228,53 @@ async def test_live_item_deleted_then_updated_keeps_running() -> None:
 
 
 @pytest.mark.asyncio
+async def test_preview_of_a_live_component_delete_leaves_it_running() -> None:
+    """A preview plans the delete of a live component its parent no longer
+    mounts, and the live update's component keeps running."""
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data.update(a=1, b=2)
+    _signals.clear()
+    _signals.update(a=_Signals(), b=_Signals())
+
+    class _Parent:
+        async def process(self) -> None:
+            for key in _source_data:
+                await coco.mount(coco.component_subpath(key), _LiveWithLateItem, key)
+
+        async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+            await operator.update_full()
+            await operator.mark_ready()
+            await asyncio.Event().wait()
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("parent"), _Parent)
+
+    app = coco.App(
+        coco.AppConfig(
+            name="test_preview_of_a_live_component_delete", environment=coco_env
+        ),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait_for_stored({"a": 1, "b": 1})
+        del _source_data["b"]
+        actions = await app.update(preview=True)
+        assert actions is not None
+        assert ("b", True) in [
+            (key, coco.is_non_existence(value)) for key, value in actions
+        ]
+        assert _stored() == {"a": 1, "b": 1}
+
+        _signals["b"].go.set()
+        await _wait_for_stored({"a": 1, "b": 1, "b.late": 2})
+        assert not _signals["b"].cancelled.is_set()
+    finally:
+        await _stop_live_update(app, live_task)
+
+
+@pytest.mark.asyncio
 async def test_live_cycle_started_before_its_delete_restores_nothing() -> None:
     """Cycles that had started when their live component was deleted do not
     bring the deleted target state back: the delete waits for the cycle that

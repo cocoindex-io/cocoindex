@@ -2078,8 +2078,12 @@ pub(crate) async fn submit<Prof: EngineProfile>(
         // A deleted live component stops: its `process_live` would otherwise
         // keep running cycles that declare the target states deleted here.
         // Its running subpath ops finish before this delete's child sweep, and
-        // its queued ones are dropped, unless the drain times out.
-        if let Some(live_state) = live_state {
+        // its queued ones are dropped, unless the drain times out. A preview's
+        // delete, which persists nothing, leaves it running: the component is
+        // the one the app's live update runs.
+        if let Some(live_state) = live_state
+            && app_store.write_scope() == WriteScope::Persisted
+        {
             stop_deleted_live_component(comp_ctx.component(), &live_state).await;
         }
     }
