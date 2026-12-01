@@ -1658,10 +1658,13 @@ def test_the_doc_is_the_same_for_a_run_with_a_new_state(
 ) -> None:
     """The doc's tag comes from the declaration, so a fresh state store (another
     machine, a deleted database) finds the doc rather than creating a copy."""
-    setup.run(setup.app("first_state"), BRIEF)
+    suffix = "paginated" if empty_first_drive_page else "single_page"
+    setup.run(setup.app(f"first_state_{suffix}"), BRIEF)
     (doc_id,) = setup.google.files
     setup.google.empty_first_drive_page = empty_first_drive_page
-    setup.run(setup.app("second_state"), BRIEF.replace("Ship the", "Ship the new"))
+    setup.run(
+        setup.app(f"second_state_{suffix}"), BRIEF.replace("Ship the", "Ship the new")
+    )
     assert list(setup.google.files) == [doc_id]
     assert "Ship the new connector in 1.3." in [
         t for _, _, t in setup.google.only_doc().lines()
