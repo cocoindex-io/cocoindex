@@ -422,6 +422,7 @@ class FakeGoogle:
     after_read: Callable[[FakeDoc], None] | None = None
     disabled_api: str | None = None  # "docs" refuses every Docs call as not enabled
     grant_scope: str = ""
+    empty_first_drive_page: bool = False
 
     def issue(self) -> str:
         self.issued += 1
@@ -529,6 +530,10 @@ class FakeGoogle:
             self.docs[doc_id] = FakeDoc(doc_id)
             return 200, {"id": doc_id}
         if path == "/drive/v3/files" and method == "GET":
+            if self.empty_first_drive_page:
+                if "pageToken" not in query:
+                    return 200, {"files": [], "nextPageToken": "second-page"}
+                assert query["pageToken"] == "second-page"
             q = query["q"]
             key, value = (
                 q.split("key='")[1].split("'")[0],
@@ -1647,11 +1652,15 @@ def test_a_read_reruns_its_reader_on_a_persons_edit_only(setup: Setup) -> None:
     assert len(_watch_runs) - before == 1 and _watch_runs[-1] is None
 
 
-def test_the_doc_is_the_same_for_a_run_with_a_new_state(setup: Setup) -> None:
+@pytest.mark.parametrize("empty_first_drive_page", [False, True])
+def test_the_doc_is_the_same_for_a_run_with_a_new_state(
+    setup: Setup, empty_first_drive_page: bool
+) -> None:
     """The doc's tag comes from the declaration, so a fresh state store (another
     machine, a deleted database) finds the doc rather than creating a copy."""
     setup.run(setup.app("first_state"), BRIEF)
     (doc_id,) = setup.google.files
+    setup.google.empty_first_drive_page = empty_first_drive_page
     setup.run(setup.app("second_state"), BRIEF.replace("Ship the", "Ship the new"))
     assert list(setup.google.files) == [doc_id]
     assert "Ship the new connector in 1.3." in [
