@@ -639,7 +639,14 @@ async def read(
         kwargs["range"] = f"bytes=0-{size - 1}"
 
     def _fetch() -> bytes:
-        response = client.get_object(**kwargs)
+        try:
+            response = client.get_object(**kwargs)
+        except ServiceError as e:
+            if size > 0 and e.status == 416:
+                # A range read of a zero-byte object is not satisfiable; its
+                # first bytes are no bytes.
+                return b""
+            raise
         return cast(bytes, response.data.raw.read())
 
     return await asyncio.to_thread(_fetch)
