@@ -284,6 +284,11 @@ def _is_dataclass_instance(obj: object) -> bool:
     return dataclasses.is_dataclass(obj) and not isinstance(obj, type)
 
 
+def _is_namedtuple_instance(obj: object) -> bool:
+    """Check if obj is a NamedTuple instance (not a class, not a plain tuple)."""
+    return isinstance(obj, tuple) and hasattr(type(obj), "_fields")
+
+
 def _is_pydantic_model(obj: object) -> bool:
     """Check if obj is a Pydantic v2 model instance."""
     return hasattr(obj, "__pydantic_fields__") and not isinstance(obj, type)  # type: ignore[attr-defined]
@@ -307,6 +312,29 @@ def _canonicalize_dataclass(
         tuple(
             (field.name, _canonicalize(getattr(obj, field.name), _seen, state_methods))
             for field in fields
+        ),
+    )
+
+
+def _canonicalize_namedtuple(
+    obj: object,
+    _seen: dict[int, int],
+    state_methods: list[StateFnEntry],
+) -> Fingerprintable:
+    """Canonicalize a NamedTuple instance.
+
+    Includes the type identity and field names, so two NamedTuple types with
+    the same values (or a plain tuple with the same values) do not collide.
+    Format: ("namedtuple", module, qualname, ((field_name, value), ...))
+    """
+    typ = type(obj)
+    field_names: tuple[str, ...] = typ._fields  # type: ignore[attr-defined]
+    return (
+        "namedtuple",
+        *_type_identity_parts(typ),
+        tuple(
+            (name, _canonicalize(getattr(obj, name), _seen, state_methods))
+            for name in field_names
         ),
     )
 
@@ -574,7 +602,13 @@ def _canonicalize(
     result: Fingerprintable
 
     # 4) Containers
-    if isinstance(obj, typing.Sequence):
+    # NamedTuples are Sequences, but they carry a type identity and field
+    # names — canonicalizing them as plain ("seq", ...) would collide with a
+    # plain tuple (or another NamedTuple type) holding the same values.
+    if _is_namedtuple_instance(obj):
+        result = _canonicalize_namedtuple(obj, _seen, state_methods)
+
+    elif isinstance(obj, typing.Sequence):
         result = ("seq", tuple(_canonicalize(e, _seen, state_methods) for e in obj))
 
     elif isinstance(obj, typing.Mapping):
