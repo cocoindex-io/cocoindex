@@ -87,44 +87,22 @@ Example: [Consume Kafka into LanceDB](/docs/examples/kafka-to-lancedb/)
 
 The [examples](/docs/examples/) page has more.<Lang only="rust"> The examples there are in Python. Many of them have a Rust port in [`examples/rust`](https://github.com/cocoindex-io/cocoindex/tree/main/examples/rust).</Lang>
 
-## The second run is the hard one
+## Without CocoIndex and with it
 
 The first version of a pipeline is short. It reads each item, transforms it, and writes the result.
 That version is correct once. After that, the source changes, and so does your code.
 
 One way to keep the target current is to rebuild everything on a schedule.
 Each rebuild runs every embedding and every LLM call again, and the data is stale between rebuilds.
+The other way is to make the pipeline incremental. That adds five jobs:
 
-The other way is to make the pipeline incremental yourself. Your code then has five more jobs.
-
-**1. Turn each source change into the right target changes.**
-One source item usually produces several target items.
-For example, one document becomes many chunks, and each chunk is one row.
-
-| The source change | What your code must do to the target |
-|---|---|
-| A new document | Insert one row for each chunk. |
-| An edited document | Compare the new chunks with the old rows. Insert some rows, update some, delete some, and leave the rest. |
-| A deleted document | Find every row that came from the document, and delete it. |
-
-For an edit or a delete, your code must know which rows each document produced before.
-It therefore needs a record of the earlier runs.
-
-**2. Handle a change to your own code.**
-A new prompt, chunk size or model makes existing rows out of date.
-Your code must find those rows, compute them again, and replace them.
-A new field in a row also changes the table.
-
-**3. Find the changes, completely and quickly.**
-A scan finds every change, but it takes time, so the target is stale between scans.
-Change events, such as file system notifications or a database change feed, arrive immediately. But the pipeline sees them only while it runs.
-A pipeline that needs fresh data needs both, and both must run the same processing logic.
-
-**4. Do not repeat expensive work.**
-The pipeline needs a cache for each embedding and each LLM result, so that unchanged text costs nothing.
-
-**5. Recover from a run that stops halfway.**
-The target is then between two states. Your code must find which writes completed, and finish or repair the rest.
+| Job | Without CocoIndex, your code must… | With CocoIndex |
+|---|---|---|
+| **1. Turn source changes into target changes** | Keep a record of the rows that each document produced. For an edited document, compare the new chunks with the old rows, and insert, update or delete rows. For a deleted document, find its rows and delete them. | <Lang only="python">`mount_each()`</Lang><Lang only="rust">`mount_each_live()`</Lang> tracks what each file declares. `declare_row()` states the rows, and CocoIndex works out the inserts, updates and deletes. |
+| **2. Handle a change to your own code** | Find the rows that a new prompt, chunk size or model made out of date, and compute them again. Alter the table for a new field. | <Lang only="python">`memo=True`</Lang><Lang only="rust">`memo`</Lang> runs a function again when its code changes. CocoIndex alters the table for a new field. |
+| **3. Find the changes, completely and quickly** | Run a scan to find every change, and read a change feed for fresh data. Both must run the same logic. | `cocoindex update` scans. With `-L`, it keeps watching, with the same functions. |
+| **4. Not repeat expensive work** | Cache each embedding and each LLM result. | `embed()` caches its results, and <Lang only="python">`memo=True`</Lang><Lang only="rust">`memo`</Lang> caches your functions. |
+| **5. Recover from a run that stops halfway** | Find which writes completed, and finish or repair the rest. | Run it again. The table reaches the declared state. |
 
 With CocoIndex, your code stays close to the first version. It reads, transforms, and declares the result.
 CocoIndex records what each run did, in a local database. The next run uses that record to do only the work that a change requires.
