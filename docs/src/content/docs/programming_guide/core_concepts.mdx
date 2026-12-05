@@ -3,6 +3,7 @@ title: CocoIndex *core concepts*
 description: >
   Declare your outputs. CocoIndex applies changes and reuses cached results.
 ---
+import Formula from '/src/components/Formula.astro';
 import Tabs from '../../../components/Tabs.astro';
 import PipelinePlayground from '../../../components/PipelinePlayground.astro';
 
@@ -23,7 +24,11 @@ It updates only the affected part of the target, such as a search database.
 Declare the target state you want from the current source data.
 CocoIndex computes and applies the changes needed to match it.
 
+<Formula>
+
 **Target = F(Source)**
+
+</Formula>
 
 `F` is your transformation code.
 The target state is a pure function of the source state, with no other side effects.

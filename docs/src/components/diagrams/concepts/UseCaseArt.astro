@@ -7,7 +7,7 @@
 import '../diagrams.css';
 
 interface Props {
-  kind: 'search' | 'code' | 'graph' | 'extract' | 'table' | 'stream';
+  kind: 'search' | 'graph' | 'extract' | 'fanout' | 'stages' | 'sources';
 }
 const { kind } = Astro.props;
 
@@ -22,6 +22,14 @@ const NODES = [
 ];
 const DELTA_NODE = { x: 192, y: 98, r: 9 };
 const SIDE_EDGES = [[0, 2], [2, 3], [0, 1]];
+
+// High fan-out: the tops of the target rows, and the one row that a change touches.
+const FAN_ROWS = [14, 34, 54, 74, 94, 114];
+const FAN_DELTA = 2;
+
+// Multi-stage: the raw mentions on the left, and where each one enters the resolve box.
+const MENTIONS = [35, 55, 75, 95];
+const RESOLVE_IN = [60, 68, 76, 84];
 ---
 <svg class="uc-art" viewBox="0 0 240 144" aria-hidden="true">
   {kind === 'search' && (
@@ -43,25 +51,6 @@ const SIDE_EDGES = [[0, 2], [2, 3], [0, 1]];
       <rect class="dg-box" x="36" y="112" width="168" height="24" rx="6" />
       <rect class="uc-bar" x="48" y="118.5" width="66" height="5" rx="2.5" />
       <rect class="uc-bar" x="48" y="127" width="112" height="4" rx="2" />
-    </g>
-  )}
-
-  {kind === 'code' && (
-    <g>
-      {/* a source file; one function is one chunk */}
-      <rect class="dg-box" x="34" y="12" width="172" height="120" rx="8" />
-      <circle class="uc-dot" cx="47" cy="23" r="2.5" />
-      <circle class="uc-dot" cx="56" cy="23" r="2.5" />
-      <circle class="uc-dot" cx="65" cy="23" r="2.5" />
-      <path class="uc-rule" d="M34 34 H206" />
-
-      <rect class="uc-bar" x="46" y="44" width="62" height="5" rx="2.5" />
-      <g class="dg-state-new"><rect class="dg-box" x="52" y="56" width="142" height="40" rx="5" /></g>
-      <rect class="uc-bar uc-bar--delta" x="60" y="63" width="70" height="5" rx="2.5" />
-      <rect class="uc-bar uc-bar--delta" x="70" y="73.5" width="98" height="5" rx="2.5" />
-      <rect class="uc-bar uc-bar--delta" x="70" y="84" width="52" height="5" rx="2.5" />
-      <rect class="uc-bar" x="46" y="104" width="86" height="5" rx="2.5" />
-      <rect class="uc-bar" x="58" y="115" width="112" height="5" rx="2.5" />
     </g>
   )}
 
@@ -107,51 +96,85 @@ const SIDE_EDGES = [[0, 2], [2, 3], [0, 1]];
     </g>
   )}
 
-  {kind === 'table' && (
+  {kind === 'fanout' && (
     <g>
-      {/* a source table, and a target table with one derived column */}
-      <rect class="dg-box" x="20" y="34" width="72" height="76" rx="6" />
-      <path class="uc-rule" d="M20 53 H92 M20 72 H92 M20 91 H92 M56 34 V110" />
-      {[0, 1, 2, 3].map((r) => (
-        <g>
-          <rect class="uc-bar" x="28" y={41 + r * 19} width={[18, 20, 14, 22][r]} height="5" rx="2.5" />
-          <rect class="uc-bar" x="64" y={41 + r * 19} width={[20, 14, 22, 16][r]} height="5" rx="2.5" />
-        </g>
+      {/* one source item, many target rows; a change touches one of them */}
+      <path class="dg-box" d="M24 34 a6 6 0 0 1 6 -6 H62 L78 44 V110 a6 6 0 0 1 -6 6 H30 a6 6 0 0 1 -6 -6 Z" />
+      <path class="uc-line" d="M62 28 V44 H78" />
+      <rect class="uc-bar" x="33" y="54" width="30" height="5" rx="2.5" />
+      <rect class="uc-bar" x="33" y="66" width="36" height="5" rx="2.5" />
+      <rect class="uc-bar" x="33" y="78" width="26" height="5" rx="2.5" />
+      <rect class="uc-bar" x="33" y="90" width="34" height="5" rx="2.5" />
+
+      {FAN_ROWS.map((y, i) => (
+        <path class:list={['uc-line', { 'uc-line--delta': i === FAN_DELTA }]} d={`M78 72 C104 72 104 ${y + 7} 130 ${y + 7}`} />
       ))}
-
-      <path class="uc-line" d="M102 72 H126 M121 67 L126 72 L121 77" />
-
-      <rect class="dg-box" x="136" y="34" width="86" height="76" rx="6" />
-      <g class="dg-state-new"><path class="dg-box" d="M194 34 H216 a6 6 0 0 1 6 6 V104 a6 6 0 0 1 -6 6 H194 Z" /></g>
-      <path class="uc-rule" d="M136 53 H194 M136 72 H194 M136 91 H194 M165 34 V110" />
-      {[0, 1, 2, 3].map((r) => (
-        <g>
-          <rect class="uc-bar" x="143" y={41 + r * 19} width={[14, 16, 12, 16][r]} height="5" rx="2.5" />
-          <rect class="uc-bar" x="172" y={41 + r * 19} width={[16, 12, 16, 14][r]} height="5" rx="2.5" />
-          <rect class="uc-bar uc-bar--delta" x="201" y={41 + r * 19} width="14" height="5" rx="2.5" />
-        </g>
+      {FAN_ROWS.map((y, i) => (
+        i === FAN_DELTA
+          ? <g>
+              <g class="dg-state-new"><rect class="dg-box" x="130" y={y} width="88" height="14" rx="3" /></g>
+              <rect class="uc-bar uc-bar--delta" x="138" y={y + 4.5} width="52" height="5" rx="2.5" />
+            </g>
+          : <g>
+              <rect class="dg-box" x="130" y={y} width="88" height="14" rx="3" />
+              <rect class="uc-bar" x="138" y={y + 4.5} width={[44, 60, 0, 36, 56, 48][i]} height="5" rx="2.5" />
+            </g>
       ))}
     </g>
   )}
 
-  {kind === 'stream' && (
+  {kind === 'stages' && (
     <g>
-      {/* messages on a topic; each one goes to the store that matches it */}
-      <path class="uc-rule" d="M18 72 H132" />
-      <rect class="dg-box" x="20" y="64" width="24" height="16" rx="8" />
-      <rect class="dg-box" x="50" y="64" width="24" height="16" rx="8" />
-      <rect class="dg-box" x="80" y="64" width="24" height="16" rx="8" />
-      <g class="dg-state-new"><rect class="dg-box" x="110" y="64" width="24" height="16" rx="8" /></g>
+      {/* stage 1: raw mentions; stage 2: resolve them; stage 3: link them in a graph */}
+      {MENTIONS.map((y) => <rect class="dg-box" x="16" y={y} width="46" height="14" rx="7" />)}
+      {MENTIONS.map((y, i) => (
+        <path class="uc-line" d={`M62 ${y + 7} C78 ${y + 7} 78 ${RESOLVE_IN[i]} 94 ${RESOLVE_IN[i]}`} />
+      ))}
 
-      <path class="uc-line uc-line--delta" d="M138 72 C154 72 152 40 168 40 M163 35.5 L168 40 L162.5 44" />
-      <path class="uc-line" d="M138 72 C154 72 152 104 168 104 M162.5 100 L168 104 L163 108.5" />
+      <rect class="dg-box" x="94" y="42" width="52" height="60" rx="8" />
+      <path class="uc-line" d="M104 56 L132 72 M104 72 H132 M104 88 L132 72" />
+      <circle class="uc-dot" cx="104" cy="56" r="3" />
+      <circle class="uc-dot" cx="104" cy="72" r="3" />
+      <circle class="uc-dot" cx="104" cy="88" r="3" />
+      <g class="dg-state-new"><circle class="dg-box" cx="133" cy="72" r="5" /></g>
 
-      <g class="dg-state-new">
-        <path class="dg-box" d="M174 32 V50 a22 6 0 0 0 44 0 V32" />
-        <ellipse class="dg-box" cx="196" cy="32" rx="22" ry="6" />
-      </g>
-      <path class="dg-box" d="M174 96 V114 a22 6 0 0 0 44 0 V96" />
-      <ellipse class="dg-box" cx="196" cy="96" rx="22" ry="6" />
+      <path class="uc-line" d="M152 72 H170 M165 67 L170 72 L165 77" />
+
+      <path class="uc-line" d="M184 46 L216 72 M184 98 L216 72 M184 46 V98" />
+      <path class="uc-line uc-line--delta" d="M184 46 L216 72" />
+      <circle class="dg-box" cx="184" cy="98" r="8" />
+      <circle class="dg-box" cx="216" cy="72" r="8" />
+      <g class="dg-state-new"><circle class="dg-box" cx="184" cy="46" r="8" /></g>
+    </g>
+  )}
+  {kind === 'sources' && (
+    <g>
+      {/* three kinds of source feed one target; a change in one source touches its own rows */}
+      <path class="dg-box" d="M24 16 a5 5 0 0 1 5 -5 H50 L60 21 V45 a5 5 0 0 1 -5 5 H29 a5 5 0 0 1 -5 -5 Z" />
+      <path class="uc-line" d="M50 11 V21 H60" />
+      <rect class="uc-bar" x="31" y="28" width="20" height="4" rx="2" />
+      <rect class="uc-bar" x="31" y="37" width="14" height="4" rx="2" />
+
+      <g class="dg-state-new"><rect class="dg-box" x="20" y="58" width="44" height="30" rx="5" /></g>
+      <path class="uc-rule" d="M20 68 H64 M20 78 H64 M42 58 V88" />
+
+      <path class="dg-box" d="M22 104 V122 a20 5 0 0 0 40 0 V104" />
+      <ellipse class="dg-box" cx="42" cy="104" rx="20" ry="5" />
+
+      <path class="uc-line" d="M60 31 C98 31 98 66 132 66" />
+      <path class="uc-line uc-line--delta" d="M64 73 H132 M127 68 L132 73 L127 78" />
+      <path class="uc-line" d="M62 115 C98 115 98 80 132 80" />
+
+      <rect class="dg-box" x="140" y="28" width="82" height="90" rx="6" />
+      {[0, 1, 2, 3, 4].map((r) => (
+        r === 2
+          ? <g>
+              <g class="dg-state-new"><rect class="dg-box" x="140" y="64" width="82" height="18" /></g>
+              <rect class="uc-bar uc-bar--delta" x="150" y="70.5" width="52" height="5" rx="2.5" />
+            </g>
+          : <rect class="uc-bar" x="150" y={34.5 + r * 18} width={[44, 58, 0, 36, 50][r]} height="5" rx="2.5" />
+      ))}
+      <path class="uc-rule" d="M140 46 H222 M140 100 H222" />
     </g>
   )}
 </svg>
