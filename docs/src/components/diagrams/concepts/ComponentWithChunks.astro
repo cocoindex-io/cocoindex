@@ -41,8 +41,18 @@ interface Props {
   /** Header of each component box. Defaults to "Processing Component";
      a page that has not introduced that term passes the function's name. */
   componentLabel?: string;
+  /** Names of the source and the target, when a page has its own example. */
+  sourceLabel?: string;
+  targetLabel?: string;
+  /** Dim what this run did not repeat: a component with a cache hit, and
+     an embedding with a cache hit together with its unchanged target. */
+  dimReused?: boolean;
 }
-const { memoized = false, scenario, componentLabel } = Astro.props;
+const {
+  memoized = false, scenario, componentLabel,
+  sourceLabel = 'Drive Folder', targetLabel = 'Vector Database',
+  dimReused = false,
+} = Astro.props;
 
 const defaultRows: RowEntry[] = [
   { file: 'a.md', chunks: [
@@ -114,9 +124,9 @@ const PC_X   = FILE_X + FILE_W + FILE_TO_PC_GAP;
   title={`${componentLabel ?? 'Processing component'} with chunks`}
   desc={`Each file is split into chunks; ${componentLabel ?? 'the processing component'} produces one target state per chunk and syncs them as a unit.`}
 >
-  <LogicBox x={DRIVE.x} y={DRIVE.y} w={DRIVE.w} h={DRIVE.h} label="Drive Folder" />
+  <LogicBox x={DRIVE.x} y={DRIVE.y} w={DRIVE.w} h={DRIVE.h} label={sourceLabel} />
   <AppContainer x={APP.x} y={APP.y} w={APP.w} h={APP.h} />
-  <LogicBox x={VDB.x} y={VDB.y} w={VDB.w} h={VDB.h} label="Vector Database" />
+  <LogicBox x={VDB.x} y={VDB.y} w={VDB.w} h={VDB.h} label={targetLabel} />
 
   {rows.map((row, ri) => {
     const PC_H = rowLayouts[ri].h;
@@ -135,6 +145,12 @@ const PC_X   = FILE_X + FILE_W + FILE_TO_PC_GAP;
       ...c,
       state: c.state ?? (row.pcState === 'removed' ? 'removed' : undefined),
     }));
+    // A component with a cache hit did no work at all. In a component that
+    // ran, an embedding with a cache hit and its target did not change.
+    const dimRow = dimReused && row.pcStatus === 'cache-ready';
+    const rowDim = dimRow ? 'dg-dim' : '';
+    const reusedDim = (c: ChunkEntry) =>
+      dimRow || (dimReused && c.embedStatus === 'cache-ready') ? 'dg-dim' : '';
 
     return (
       <g>
@@ -147,9 +163,10 @@ const PC_X   = FILE_X + FILE_W + FILE_TO_PC_GAP;
           x={FILE_X} y={fileY} w={FILE_W} h={FILE_H}
           label={row.file}
           state={row.fileState}
+          class={rowDim}
         />
         {/* file → Processing Component */}
-        <FlowArrow d={`M ${FILE_X + FILE_W} ${rowCY} L ${PC_X} ${rowCY}`} />
+        <FlowArrow d={`M ${FILE_X + FILE_W} ${rowCY} L ${PC_X} ${rowCY}`} class={rowDim} />
 
         <ProcessingComponent
           x={PC_X} y={pcY} w={PC_W} h={PC_H}
@@ -157,6 +174,7 @@ const PC_X   = FILE_X + FILE_W + FILE_TO_PC_GAP;
           memoized={memoized}
           status={row.pcStatus}
           state={row.pcState}
+          class={rowDim}
         >
           <LogicBox
             x={SPLIT_DX}
@@ -165,6 +183,7 @@ const PC_X   = FILE_X + FILE_W + FILE_TO_PC_GAP;
             h={SPLIT_H}
             label="Split into chunks"
             state={row.splitState}
+            class={rowDim}
           />
 
           {effectiveChunks.map((c, i) => {
@@ -174,6 +193,7 @@ const PC_X   = FILE_X + FILE_W + FILE_TO_PC_GAP;
               <g>
                 <FlowArrow
                   d={`M ${SPLIT_DX + SPLIT_W} ${LOCAL_CY} C ${SPLIT_DX + SPLIT_W + 12} ${LOCAL_CY}, ${CHUNK_DX - 12} ${localCY}, ${CHUNK_DX} ${localCY}`}
+                  class={rowDim}
                 />
                 <DataBox
                   x={CHUNK_DX}
@@ -181,8 +201,9 @@ const PC_X   = FILE_X + FILE_W + FILE_TO_PC_GAP;
                   w={CHUNK_W} h={CHUNK_H}
                   label={c.label}
                   state={c.state}
+                  class={rowDim}
                 />
-                <FlowArrow d={`M ${CHUNK_DX + CHUNK_W} ${localCY} L ${EMBED_DX} ${localCY}`} />
+                <FlowArrow d={`M ${CHUNK_DX + CHUNK_W} ${localCY} L ${EMBED_DX} ${localCY}`} class={reusedDim(c)} />
                 <LogicBox
                   x={EMBED_DX}
                   y={localCY - EMBED_H / 2}
@@ -191,14 +212,16 @@ const PC_X   = FILE_X + FILE_W + FILE_TO_PC_GAP;
                   memoized={memoized}
                   status={c.embedStatus}
                   state={c.state}
+                  class={reusedDim(c)}
                 />
-                <FlowArrow d={`M ${EMBED_DX + EMBED_W} ${localCY} L ${VECT_DX} ${localCY}`} />
+                <FlowArrow d={`M ${EMBED_DX + EMBED_W} ${localCY} L ${VECT_DX} ${localCY}`} class={reusedDim(c)} />
                 <TargetBullet
                   x={VECT_DX}
                   y={localCY - VECT_H / 2}
                   w={VECT_W} h={VECT_H}
                   label={c.vectorLabel}
                   state={c.state}
+                  class={reusedDim(c)}
                 />
               </g>
             );
@@ -213,6 +236,7 @@ const PC_X   = FILE_X + FILE_W + FILE_TO_PC_GAP;
             <Connector
               d={`M ${PC_X + VECT_DX + VECT_W} ${absCY} L ${VDB.x} ${absCY}`}
               dashed={true}
+              class={reusedDim(c)}
             />
           );
         })}

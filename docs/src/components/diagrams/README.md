@@ -68,7 +68,9 @@ src/components/diagrams/
     ├── FileProcess.astro           # thin wrapper around ComponentPerFile w/ highlight
     ├── ComponentsFanout.astro      # thin wrapper around ComponentPerFile w/ highlight
     ├── ComponentWithChunks.astro   # Drive → App(PC→Split→chunks→Embed→vectors) → VDB
-    │                               #   accepts `memoized`, `scenario` and `componentLabel` props
+    │                               #   accepts `memoized`, `scenario`, `componentLabel`,
+    │                               #   `sourceLabel`, `targetLabel` and `dimReused` props
+    ├── SourcesToTargets.astro      # kinds of source → the reader's functions → kinds of target (overview)
     └── UseCaseArt.astro            # abstract card art for a use case (overview); wrapped by components/UseCase.astro
 ```
 
@@ -193,6 +195,7 @@ Do not hardcode hex values in diagrams. Always use the vars.
 - `dg-state-{new,updated,removed,changed}` — delta states (direct-child scoped)
 - `dg-status-badge--ok` / `--refresh` — status badge variants
 - `dg-highlight` — thick palm border for "currently discussed"
+- `dg-dim` — work that a run did not repeat (skipped or reused), at reduced opacity
 - `dg-flow` — animated dashed arrow
 - `dg-connector` — static binding line
 - `dg-pulse` — pulsing dot

@@ -8,12 +8,17 @@ import UseCaseArt from './diagrams/concepts/UseCaseArt.astro';
 
 interface Props {
   art: Parameters<typeof UseCaseArt>[0]['kind'];
+  /** A short tag above the text, such as "Target" or "Pattern". */
+  label?: string;
 }
-const { art } = Astro.props;
+const { art, label } = Astro.props;
 ---
 <div class="uc-card">
   <div class="uc-card__art"><UseCaseArt kind={art} /></div>
-  <div class="uc-card__body"><slot /></div>
+  <div class="uc-card__body">
+    {label && <p class="uc-card__label">{label}</p>}
+    <slot />
+  </div>
 </div>
 
 <style>
@@ -40,11 +45,30 @@ const { art } = Astro.props;
     line-height: 1.5;
     color: var(--muted);
   }
-  :global(.prose) .uc-card__body :global(p:first-child) {
+  :global(.prose) .uc-card__body .uc-card__label {
+    margin: 0 0 6px;
+    font-family: var(--mono);
+    font-size: 0.75rem;
+    line-height: 1.3;
+    color: var(--text-3);
+  }
+  /* The title is the first paragraph of the page's Markdown. */
+  :global(.prose) .uc-card__body :global(p:first-child:not(.uc-card__label)),
+  :global(.prose) .uc-card__body .uc-card__label + :global(p) {
     font-size: 1rem;
     line-height: 1.3;
     letter-spacing: -0.01em;
     color: var(--maroon-ink);
   }
   :global(.prose) .uc-card__body :global(p:last-child) { margin-bottom: 0; }
+  /* The site's link style skips anything inside a "card" class, so the card
+     gives its links the same underline. */
+  :global(.prose) .uc-card__body :global(a) {
+    color: var(--maroon-ink);
+    text-decoration: underline;
+    text-decoration-color: var(--rule-strong);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+  }
+  :global(.prose) .uc-card__body :global(a:hover) { text-decoration-color: var(--muted); }
 </style>
