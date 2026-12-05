@@ -5,6 +5,7 @@ description: >
   and watch incremental processing only reprocess files that actually changed.
 languages: [python]
 ---
+import Formula from '/src/components/Formula.astro';
 import AppExample from '/src/components/diagrams/concepts/AppExample.astro';
 import FileProcess from '/src/components/diagrams/concepts/FileProcess.astro';
 import ComponentsFanout from '/src/components/diagrams/concepts/ComponentsFanout.astro';
@@ -26,7 +27,11 @@ Build an app that converts PDF files to Markdown and saves them to a local direc
 
 You write the transformation as ordinary Python functions. You write no code for updates or deletes.
 
+<Formula>
+
 **Target = F(Source)**
+
+</Formula>
 
 When a PDF changes, CocoIndex converts it again and updates its Markdown output.
 When you change the code of the transformation, CocoIndex does the same for every PDF.
