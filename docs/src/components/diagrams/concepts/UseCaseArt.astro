@@ -1,0 +1,170 @@
+---
+/** Abstract illustration for a use-case card: it shows what the target looks
+   like, not how the pipeline runs. Neutral shapes; periwinkle marks the one
+   part that a change touches, as in the other diagrams. Decorative: the
+   card's heading names the use case, so the SVG is hidden from assistive
+   technology. */
+import '../diagrams.css';
+
+interface Props {
+  kind: 'search' | 'code' | 'graph' | 'extract' | 'table' | 'stream';
+}
+const { kind } = Astro.props;
+
+// Knowledge graph: a hub, its neighbours, and the edges between them.
+const HUB = { x: 120, y: 72 };
+const NODES = [
+  { x: 56, y: 38, r: 8 },
+  { x: 54, y: 106, r: 8 },
+  { x: 120, y: 20, r: 6 },
+  { x: 184, y: 34, r: 8 },
+  { x: 124, y: 124, r: 7 },
+];
+const DELTA_NODE = { x: 192, y: 98, r: 9 };
+const SIDE_EDGES = [[0, 2], [2, 3], [0, 1]];
+---
+<svg class="uc-art" viewBox="0 0 240 144" aria-hidden="true">
+  {kind === 'search' && (
+    <g>
+      {/* a query, and ranked results; the top result is the fresh one */}
+      <rect class="dg-box" x="36" y="14" width="168" height="26" rx="13" />
+      <circle class="uc-line" cx="53" cy="26" r="5" />
+      <path class="uc-line" d="M57 30 L61 34" />
+      <rect class="uc-bar" x="70" y="24.5" width="76" height="5" rx="2.5" />
+
+      <g class="dg-state-new"><rect class="dg-box" x="36" y="52" width="168" height="24" rx="6" /></g>
+      <rect class="uc-bar uc-bar--delta" x="48" y="58.5" width="84" height="5" rx="2.5" />
+      <rect class="uc-bar uc-bar--delta" x="48" y="67" width="126" height="4" rx="2" />
+
+      <rect class="dg-box" x="36" y="82" width="168" height="24" rx="6" />
+      <rect class="uc-bar" x="48" y="88.5" width="104" height="5" rx="2.5" />
+      <rect class="uc-bar" x="48" y="97" width="72" height="4" rx="2" />
+
+      <rect class="dg-box" x="36" y="112" width="168" height="24" rx="6" />
+      <rect class="uc-bar" x="48" y="118.5" width="66" height="5" rx="2.5" />
+      <rect class="uc-bar" x="48" y="127" width="112" height="4" rx="2" />
+    </g>
+  )}
+
+  {kind === 'code' && (
+    <g>
+      {/* a source file; one function is one chunk */}
+      <rect class="dg-box" x="34" y="12" width="172" height="120" rx="8" />
+      <circle class="uc-dot" cx="47" cy="23" r="2.5" />
+      <circle class="uc-dot" cx="56" cy="23" r="2.5" />
+      <circle class="uc-dot" cx="65" cy="23" r="2.5" />
+      <path class="uc-rule" d="M34 34 H206" />
+
+      <rect class="uc-bar" x="46" y="44" width="62" height="5" rx="2.5" />
+      <g class="dg-state-new"><rect class="dg-box" x="52" y="56" width="142" height="40" rx="5" /></g>
+      <rect class="uc-bar uc-bar--delta" x="60" y="63" width="70" height="5" rx="2.5" />
+      <rect class="uc-bar uc-bar--delta" x="70" y="73.5" width="98" height="5" rx="2.5" />
+      <rect class="uc-bar uc-bar--delta" x="70" y="84" width="52" height="5" rx="2.5" />
+      <rect class="uc-bar" x="46" y="104" width="86" height="5" rx="2.5" />
+      <rect class="uc-bar" x="58" y="115" width="112" height="5" rx="2.5" />
+    </g>
+  )}
+
+  {kind === 'graph' && (
+    <g>
+      {/* entities and relationships; one entity and its edge are new */}
+      {NODES.map((n) => <path class="uc-line" d={`M${HUB.x} ${HUB.y} L${n.x} ${n.y}`} />)}
+      {SIDE_EDGES.map(([a, b]) => (
+        <path class="uc-line" d={`M${NODES[a].x} ${NODES[a].y} L${NODES[b].x} ${NODES[b].y}`} />
+      ))}
+      <path class="uc-line uc-line--delta" d={`M${HUB.x} ${HUB.y} L${DELTA_NODE.x} ${DELTA_NODE.y}`} />
+      {NODES.map((n) => <circle class="dg-box" cx={n.x} cy={n.y} r={n.r} />)}
+      <circle class="dg-box" cx={HUB.x} cy={HUB.y} r="12" />
+      <g class="dg-state-new"><circle class="dg-box" cx={DELTA_NODE.x} cy={DELTA_NODE.y} r={DELTA_NODE.r} /></g>
+    </g>
+  )}
+
+  {kind === 'extract' && (
+    <g>
+      {/* a document on the left; the fields found in it become a row */}
+      <path class="dg-box" d="M28 22 a6 6 0 0 1 6 -6 H82 L100 34 V122 a6 6 0 0 1 -6 6 H34 a6 6 0 0 1 -6 -6 Z" />
+      <path class="uc-line" d="M82 16 V34 H100" />
+      <rect class="uc-bar" x="38" y="44" width="46" height="5" rx="2.5" />
+      <rect class="uc-bar uc-bar--delta" x="38" y="56" width="32" height="5" rx="2.5" />
+      <rect class="uc-bar" x="38" y="68" width="52" height="5" rx="2.5" />
+      <rect class="uc-bar" x="38" y="80" width="40" height="5" rx="2.5" />
+      <rect class="uc-bar uc-bar--delta" x="38" y="92" width="44" height="5" rx="2.5" />
+      <rect class="uc-bar" x="38" y="104" width="28" height="5" rx="2.5" />
+
+      <path class="uc-line" d="M110 72 H134 M129 67 L134 72 L129 77" />
+
+      <rect class="dg-box" x="144" y="36" width="78" height="72" rx="6" />
+      <g class="dg-state-new"><rect class="dg-box" x="144" y="72" width="78" height="18" /></g>
+      <path class="uc-rule" d="M144 54 H222 M144 72 H222 M144 90 H222 M183 36 V108" />
+      <rect class="uc-bar" x="152" y="42.5" width="20" height="5" rx="2.5" />
+      <rect class="uc-bar" x="191" y="42.5" width="22" height="5" rx="2.5" />
+      <rect class="uc-bar" x="152" y="60.5" width="24" height="5" rx="2.5" />
+      <rect class="uc-bar" x="191" y="60.5" width="16" height="5" rx="2.5" />
+      <rect class="uc-bar uc-bar--delta" x="152" y="78.5" width="18" height="5" rx="2.5" />
+      <rect class="uc-bar uc-bar--delta" x="191" y="78.5" width="24" height="5" rx="2.5" />
+      <rect class="uc-bar" x="152" y="96.5" width="22" height="5" rx="2.5" />
+      <rect class="uc-bar" x="191" y="96.5" width="14" height="5" rx="2.5" />
+    </g>
+  )}
+
+  {kind === 'table' && (
+    <g>
+      {/* a source table, and a target table with one derived column */}
+      <rect class="dg-box" x="20" y="34" width="72" height="76" rx="6" />
+      <path class="uc-rule" d="M20 53 H92 M20 72 H92 M20 91 H92 M56 34 V110" />
+      {[0, 1, 2, 3].map((r) => (
+        <g>
+          <rect class="uc-bar" x="28" y={41 + r * 19} width={[18, 20, 14, 22][r]} height="5" rx="2.5" />
+          <rect class="uc-bar" x="64" y={41 + r * 19} width={[20, 14, 22, 16][r]} height="5" rx="2.5" />
+        </g>
+      ))}
+
+      <path class="uc-line" d="M102 72 H126 M121 67 L126 72 L121 77" />
+
+      <rect class="dg-box" x="136" y="34" width="86" height="76" rx="6" />
+      <g class="dg-state-new"><path class="dg-box" d="M194 34 H216 a6 6 0 0 1 6 6 V104 a6 6 0 0 1 -6 6 H194 Z" /></g>
+      <path class="uc-rule" d="M136 53 H194 M136 72 H194 M136 91 H194 M165 34 V110" />
+      {[0, 1, 2, 3].map((r) => (
+        <g>
+          <rect class="uc-bar" x="143" y={41 + r * 19} width={[14, 16, 12, 16][r]} height="5" rx="2.5" />
+          <rect class="uc-bar" x="172" y={41 + r * 19} width={[16, 12, 16, 14][r]} height="5" rx="2.5" />
+          <rect class="uc-bar uc-bar--delta" x="201" y={41 + r * 19} width="14" height="5" rx="2.5" />
+        </g>
+      ))}
+    </g>
+  )}
+
+  {kind === 'stream' && (
+    <g>
+      {/* messages on a topic; each one goes to the store that matches it */}
+      <path class="uc-rule" d="M18 72 H132" />
+      <rect class="dg-box" x="20" y="64" width="24" height="16" rx="8" />
+      <rect class="dg-box" x="50" y="64" width="24" height="16" rx="8" />
+      <rect class="dg-box" x="80" y="64" width="24" height="16" rx="8" />
+      <g class="dg-state-new"><rect class="dg-box" x="110" y="64" width="24" height="16" rx="8" /></g>
+
+      <path class="uc-line uc-line--delta" d="M138 72 C154 72 152 40 168 40 M163 35.5 L168 40 L162.5 44" />
+      <path class="uc-line" d="M138 72 C154 72 152 104 168 104 M162.5 100 L168 104 L163 108.5" />
+
+      <g class="dg-state-new">
+        <path class="dg-box" d="M174 32 V50 a22 6 0 0 0 44 0 V32" />
+        <ellipse class="dg-box" cx="196" cy="32" rx="22" ry="6" />
+      </g>
+      <path class="dg-box" d="M174 96 V114 a22 6 0 0 0 44 0 V96" />
+      <ellipse class="dg-box" cx="196" cy="96" rx="22" ry="6" />
+    </g>
+  )}
+</svg>
+
+<style>
+  .uc-art { display: block; width: 100%; height: auto; }
+  /* strokes without a fill: arrows, edges, the magnifier */
+  .uc-line { fill: none; stroke: var(--text-3); stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
+  .uc-line--delta { stroke: var(--coral); stroke-width: 1.6; }
+  /* hairlines inside a shape: table grid, title bar, the topic's track */
+  .uc-rule { fill: none; stroke: var(--rule-strong); stroke-width: 1; }
+  /* a line of text */
+  .uc-bar { fill: var(--cream-dim); }
+  .uc-bar--delta { fill: var(--coral); }
+  .uc-dot { fill: var(--cream-dim); }
+</style>
