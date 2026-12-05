@@ -1,9 +1,11 @@
 """Tests for logic change detection: memoized results are invalidated when function code changes."""
 
+import asyncio
 import copy
 import gc
 import pathlib
 import sys
+import time
 from types import ModuleType
 from collections.abc import Iterator
 from typing import Any
@@ -1491,3 +1493,240 @@ def test_fn_hit_still_reports_transitive_logic_deps_to_rebuilt_caller(
         )
     finally:
         core.register_logic_fingerprint(baz_fp)
+
+
+# ============================================================================
+# Runner and batching bodies: what the body calls and reads reaches its callers
+# ============================================================================
+
+_BODY_XS = (1, 2, 3)
+_body_entered: list[int] = []
+_body_runs: list[str] = []
+_body_batch_sizes: list[int] = []
+_body_results: dict[int, Any] = {}
+
+
+def _hold_first_batch_sync() -> None:
+    """Hold the first batch until every caller has called in, so the others
+    queue behind it and share the next batch."""
+    if len(_body_batch_sizes) > 1:
+        return
+    deadline = time.monotonic() + 10
+    while len(_body_entered) < len(_BODY_XS):
+        assert time.monotonic() < deadline, "not every caller called in"
+        time.sleep(0.005)
+    time.sleep(0.2)
+
+
+async def _hold_first_batch() -> None:
+    """`_hold_first_batch_sync` for an async body, which shares its callers'
+    event loop."""
+    if len(_body_batch_sizes) > 1:
+        return
+    deadline = time.monotonic() + 10
+    while len(_body_entered) < len(_BODY_XS):
+        assert time.monotonic() < deadline, "not every caller called in"
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0.2)
+
+
+@coco.fn
+def _body_helper(x: int) -> int:
+    _body_runs.append("helper")
+    return x * 10
+
+
+@coco.fn.as_async(memo=True, runner=coco.GPU)
+def _body_runner_sync(x: int) -> int:
+    return _body_helper(x)
+
+
+@coco.fn.as_async(memo=True, runner=coco.GPU)
+async def _body_runner_async(x: int) -> int:
+    return _body_helper(x)
+
+
+@coco.fn.as_async(memo=True, batching=True)
+def _body_batched_sync(xs: list[int]) -> list[int]:
+    _body_batch_sizes.append(len(xs))
+    _hold_first_batch_sync()
+    return [_body_helper(x) for x in xs]
+
+
+@coco.fn.as_async(memo=True, batching=True)
+async def _body_batched_async(xs: list[int]) -> list[int]:
+    _body_batch_sizes.append(len(xs))
+    await _hold_first_batch()
+    return [_body_helper(x) for x in xs]
+
+
+@coco.fn.as_async(memo=True, batching=True, runner=coco.GPU)
+def _body_batched_gpu(xs: list[int]) -> list[int]:
+    _body_batch_sizes.append(len(xs))
+    _hold_first_batch_sync()
+    return [_body_helper(x) for x in xs]
+
+
+@coco.fn
+async def _body_call(fn: Any, x: int) -> None:
+    _body_entered.append(x)
+    _body_results[x] = await fn(x)
+
+
+def _body_app(name: str, fn: Any, env: coco.Environment) -> coco.App[[], None]:
+    """An app with a component per item of `_BODY_XS`, each calling `fn` once
+    on it, concurrently."""
+
+    @coco.fn
+    async def app_main() -> None:
+        for x in _BODY_XS:
+            await coco.mount(coco.component_subpath(str(x)), _body_call, fn, x)
+
+    return coco.App(coco.AppConfig(name=name, environment=env), app_main)
+
+
+def _clear_body_records() -> None:
+    _body_entered.clear()
+    _body_runs.clear()
+    _body_batch_sizes.clear()
+    _body_results.clear()
+
+
+@pytest.mark.parametrize(
+    ("fn", "batched"),
+    [
+        pytest.param(_body_runner_sync, False, id="runner_sync"),
+        pytest.param(_body_runner_async, False, id="runner_async"),
+        pytest.param(_body_batched_sync, True, id="batched_sync"),
+        pytest.param(_body_batched_async, True, id="batched_async"),
+        pytest.param(_body_batched_gpu, True, id="batched_gpu"),
+    ],
+)
+def test_runner_or_batching_memo_invalidated_when_called_fn_changes(
+    request: pytest.FixtureRequest, fn: Any, batched: bool
+) -> None:
+    """A memoized runner or batching function is invalidated when a `@coco.fn` its
+    body calls changes, for every component a shared batch served."""
+    app = _body_app(
+        f"test_runner_or_batching_logic_{request.node.callspec.id}", fn, coco_env
+    )
+    _clear_body_records()
+
+    app.update_blocking()
+    assert _body_runs.count("helper") == 3
+    assert _body_results == {1: 10, 2: 20, 3: 30}
+    if batched:
+        # One batch served the calls of two components.
+        assert _body_batch_sizes == [1, 2]
+
+    _clear_body_records()
+    app.update_blocking()
+    assert _body_runs == []
+
+    # Simulate the helper's code changing: its fp leaves the registry.
+    helper_fp = _body_helper._logic_fp  # type: ignore[attr-defined]
+    assert helper_fp is not None
+    core.unregister_logic_fingerprint(helper_fp)
+    try:
+        _clear_body_records()
+        app.update_blocking()
+        assert _body_runs.count("helper") == 3
+        assert _body_results == {1: 10, 2: 20, 3: 30}
+    finally:
+        core.register_logic_fingerprint(helper_fp)
+
+
+_BODY_DEP = coco.LogicDep("_test_batched_body_logic_dep")
+
+
+async def _batched_body_records_dep(xs: list[int]) -> list[int]:
+    _body_batch_sizes.append(len(xs))
+    await _hold_first_batch()
+    coco.use_logic_dep(_BODY_DEP)
+    return xs
+
+
+_body_dep_full = coco.fn.as_async(memo=True, batching=True, logic_tracking="full")(
+    _batched_body_records_dep
+)
+_body_dep_self = coco.fn.as_async(memo=True, batching=True, logic_tracking="self")(
+    _batched_body_records_dep
+)
+_body_dep_none = coco.fn.as_async(memo=True, batching=True, logic_tracking=None)(
+    _batched_body_records_dep
+)
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(_body_dep_full, id="full"),
+        pytest.param(_body_dep_self, id="self"),
+        pytest.param(_body_dep_none, id="none"),
+    ],
+)
+def test_batched_body_logic_dep_is_the_functions_own(
+    request: pytest.FixtureRequest, fn: Any
+) -> None:
+    """A logic dependency a batched body records is the function's own, as it
+    is without batching: it invalidates every call the batch served, whatever
+    the function's `logic_tracking`."""
+    app = _body_app(
+        f"test_batched_body_logic_dep_{request.node.callspec.id}", fn, coco_env
+    )
+    _clear_body_records()
+    app.update_blocking()
+    assert _body_batch_sizes == [1, 2]
+
+    _clear_body_records()
+    app.update_blocking()
+    assert _body_batch_sizes == []
+
+    # Simulate the dependency changing: its fp leaves the registry.
+    core.unregister_logic_fingerprint(_BODY_DEP._logic_fp)
+    try:
+        _clear_body_records()
+        app.update_blocking()
+        assert sum(_body_batch_sizes) == 3
+    finally:
+        core.register_logic_fingerprint(_BODY_DEP._logic_fp)
+
+
+_body_external = {"value": 1}
+
+
+def _validate_body_external(key: str, prev: int) -> coco.MemoStateOutcome:
+    current = _body_external[key]
+    return coco.MemoStateOutcome(state=current, memo_valid=current == prev)
+
+
+_BODY_DATA_DEP = coco.DataDep(
+    "_test_batched_body_data_dep", validate=_validate_body_external
+)
+
+
+@coco.fn.as_async(memo=True, batching=True)
+async def _batched_body_reads_data(xs: list[int]) -> list[int]:
+    _body_batch_sizes.append(len(xs))
+    await _hold_first_batch()
+    coco.use_data_dep(_BODY_DATA_DEP, key="value", state=_body_external["value"])
+    return xs
+
+
+def test_batched_body_data_dep_is_recorded_for_every_call() -> None:
+    """A data dependency a batched body records is recorded for every call the
+    batch served: unchanged, they all hit; changed, they all run again."""
+    _body_external["value"] = 1
+    app = _body_app("test_batched_body_data_dep", _batched_body_reads_data, coco_env)
+    _clear_body_records()
+    app.update_blocking()
+    assert _body_batch_sizes == [1, 2]
+
+    _clear_body_records()
+    app.update_blocking()
+    assert _body_batch_sizes == []
+
+    _body_external["value"] = 2
+    _clear_body_records()
+    app.update_blocking()
+    assert sum(_body_batch_sizes) == 3

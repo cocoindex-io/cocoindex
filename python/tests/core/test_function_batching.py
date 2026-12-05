@@ -497,6 +497,36 @@ async def test_runner_queue_sharing() -> None:
     assert runner.call_count == 2
 
 
+@pytest.mark.asyncio
+async def test_batched_fns_on_one_runner_share_its_queue() -> None:
+    """Batched functions on the same runner share its batch queue: under the
+    default `max_in_flight`, a batch of one waits for the other's to finish."""
+    runner = MockRunner()
+    started: list[str] = []
+    release = asyncio.Event()
+
+    @coco.fn.as_async(batching=True, runner=runner)
+    async def fn_a(xs: list[int]) -> list[int]:
+        started.append("a")
+        await release.wait()
+        return xs
+
+    @coco.fn.as_async(batching=True, runner=runner)
+    async def fn_b(xs: list[int]) -> list[int]:
+        started.append("b")
+        return xs
+
+    task_a = asyncio.create_task(fn_a(1))
+    await wait_for_condition(lambda: started == ["a"])
+    task_b = asyncio.create_task(fn_b(2))
+    await asyncio.sleep(0.05)
+    assert started == ["a"]
+
+    release.set()
+    assert list(await asyncio.gather(task_a, task_b)) == [1, 2]
+    assert started == ["a", "b"]
+
+
 # ============================================================================
 # Runner with multiple arguments tests
 # ============================================================================
@@ -1004,8 +1034,26 @@ async def test_batching_clears_idle_batcher() -> None:
     """A batcher is dropped once no call is in flight against it."""
     assert _idle_double._batchers == {}  # type: ignore[attr-defined]
     assert await _idle_double(5) == 10
-    # The only call has drained -> no stale batcher left behind.
+    # The only call has drained -> no stale batcher left behind, nor its queue.
     assert _idle_double._batchers == {}  # type: ignore[attr-defined]
+    assert _idle_double._queues == {}  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_batcher_that_fails_to_start_leaves_nothing_behind() -> None:
+    """A call whose batcher cannot be created leaves no batcher or queue."""
+
+    def not_a_limiter(_: object) -> Any:
+        return "not a limiter"
+
+    @coco.fn.as_async(batching=True, rate_limiter=not_a_limiter)
+    async def misconfigured(xs: list[int]) -> list[int]:
+        return xs
+
+    with pytest.raises(TypeError, match="must return a RateLimiter"):
+        await misconfigured(1)
+    assert misconfigured._batchers == {}  # type: ignore[attr-defined]
+    assert misconfigured._queues == {}  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
