@@ -67,8 +67,9 @@ src/components/diagrams/
     ├── ComponentPerFile.astro      # Drive → per-file PC (Convert → a.md) → Drive
     ├── FileProcess.astro           # thin wrapper around ComponentPerFile w/ highlight
     ├── ComponentsFanout.astro      # thin wrapper around ComponentPerFile w/ highlight
-    └── ComponentWithChunks.astro   # Drive → App(PC→Split→chunks→Embed→vectors) → VDB
-                                    #   accepts `memoized` and `scenario` props
+    ├── ComponentWithChunks.astro   # Drive → App(PC→Split→chunks→Embed→vectors) → VDB
+    │                               #   accepts `memoized`, `scenario` and `componentLabel` props
+    └── UseCaseArt.astro            # abstract card art for a use case (overview); wrapped by components/UseCase.astro
 ```
 
 ## The `ShapeGroup` base
