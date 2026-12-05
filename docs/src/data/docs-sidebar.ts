@@ -28,9 +28,9 @@ export const sidebar: SidebarItem[] = [
     type: 'category',
     label: 'Getting Started',
     items: [
-      { type: 'doc', slug: 'getting_started/overview', label: 'Overview' },
-      { type: 'doc', slug: 'getting_started/installation', label: 'Installation' },
+      { type: 'doc', slug: 'getting_started/overview', label: 'Why CocoIndex' },
       { type: 'doc', slug: 'getting_started/quickstart', label: 'Quickstart' },
+      { type: 'doc', slug: 'getting_started/installation', label: 'Installation' },
       { type: 'doc', slug: 'getting_started/ai_coding_agents', label: 'Use with AI coding agents' },
     ],
   },

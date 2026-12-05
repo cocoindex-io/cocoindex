@@ -1,78 +1,351 @@
 ---
-title: CocoIndex *overview*
-rust_description: >
-  CocoIndex is a real-time data transformation framework for AI with incremental processing,
-  with a Rust SDK that builds pipelines into your own binary: only the data that actually
-  changed is reprocessed, and lineage is observable end to end.
+title: Why *CocoIndex*
 description: >
-  CocoIndex is a real-time data transformation framework for AI with incremental processing:
-  only the data that actually changed is reprocessed, lineage is observable end to end,
-  and the schema is known up front.
+  CocoIndex keeps derived data, such as a search index or a knowledge graph, in sync
+  with a source that changes. This page shows the problem it solves, the code you write,
+  and where it fits.
+rust_description: >
+  CocoIndex keeps derived data, such as a search index or a knowledge graph, in sync
+  with a source that changes. This page shows the problem it solves, the Rust code you
+  write, and where it fits.
 ---
-CocoIndex is a framework for building data processing pipelines for AI workloads, with built-in incremental processing.
+import ComponentWithChunks from '/src/components/diagrams/concepts/ComponentWithChunks.astro';
+import UseCaseGrid from '/src/components/UseCaseGrid.astro';
+import UseCase from '/src/components/UseCase.astro';
 
-## Programming model
+CocoIndex builds materialized views over data that changes, structured or unstructured.
+A materialized view is a stored result that a system keeps in sync with the data it came from.
 
-CocoIndex uses a *declarative*, state-driven programming model. You specify *what* your target should look like as a function of your source data — not *how* to incrementally update it. CocoIndex handles change detection and applies only the necessary updates automatically.
+- The **target** is the view. It is usually context for an AI agent or application: a search index, a knowledge graph, or tables. It is in your own store, such as Postgres or a vector database, and your application queries it there.
+- The **source** is a codebase, a folder of documents, chat messages, or rows in a database.
 
-If you've used React, spreadsheets, or materialized views, this will feel familiar:
-- **React**: declare UI as a function of state → React re-renders what changed
-- **Spreadsheets**: declare formulas → cells recompute when inputs change
-- **CocoIndex**: declare [target states](../programming_guide/target_state) as a function of source → CocoIndex syncs what changed
+You define the view in <Lang only="python">Python</Lang><Lang only="rust">Rust</Lang> instead of SQL:
 
-## CocoIndex features
+**Target = F(Source)**
 
-### Rust engine
-<Lang only="python">CocoIndex executes pipelines with a Rust engine and a Python API.</Lang><Lang only="rust">CocoIndex executes pipelines with a Rust engine. The Rust SDK calls that engine directly, in your own binary, with no Python runtime.</Lang>
+`F` is a set of <Lang only="python">Python</Lang><Lang only="rust">Rust</Lang> functions that you write, with your own libraries and control flow.
+CocoIndex keeps the target up to date when the source changes, and when `F` changes.
+
+## What people build with it
+
+<UseCaseGrid>
+<UseCase art="search">
+
+**Search and RAG indexes**
+
+Chunk and embed documents into a vector store. An edit replaces only the chunks that changed.
+
+Example: [Semantic search 101](/docs/examples/text-embedding/)
+
+</UseCase>
+<UseCase art="code">
+
+**Code indexes for coding agents**
+
+Split code along its syntax and embed it. A commit runs only the files that changed.
+
+Example: [Index your codebase for AI agents](/docs/examples/index-codebase/)
+
+</UseCase>
+<UseCase art="graph">
+
+**Knowledge graphs**
+
+Extract entities and relationships with an LLM into a graph database. Only an edited note goes through the LLM again.
+
+Example: [Turn meeting notes into a knowledge graph](/docs/examples/meeting-notes-to-knowledge-graph/)
+
+</UseCase>
+<UseCase art="extract">
+
+**Structured extraction**
+
+Turn PDFs, forms and transcripts into typed rows with an LLM. A run skips the documents that did not change.
+
+Example: [Patient intake extraction](/docs/examples/patient-intake-dspy/)
+
+</UseCase>
+<UseCase art="table">
+
+**Derived tables**
+
+Read rows from a database, derive new fields, and write them to a table or a vector store. Only the rows that changed run again.
+
+Example: [Postgres as a source](/docs/examples/postgres-source/)
+
+</UseCase>
+<UseCase art="stream">
+
+**Message streams**
+
+Consume a Kafka topic as keyed messages, and write each message to a table chosen by its fields. A newer message for a key updates its row, and a tombstone deletes it.
+
+Example: [Consume Kafka into LanceDB](/docs/examples/kafka-to-lancedb/)
+
+</UseCase>
+</UseCaseGrid>
+
+The [examples](/docs/examples/) page has more.<Lang only="rust"> The examples there are in Python. Many of them have a Rust port in [`examples/rust`](https://github.com/cocoindex-io/cocoindex/tree/main/examples/rust).</Lang>
+
+## The second run is the hard one
+
+The first version of a pipeline is short. It reads each item, transforms it, and writes the result.
+That version is correct once. After that, the source changes, and so does your code.
+
+One way to keep the target current is to rebuild everything on a schedule.
+Each rebuild runs every embedding and every LLM call again, and the data is stale between rebuilds.
+
+The other way is to make the pipeline incremental yourself. Your code then has five more jobs.
+
+**1. Turn each source change into the right target changes.**
+One source item usually produces several target items.
+For example, one document becomes many chunks, and each chunk is one row.
+
+| The source change | What your code must do to the target |
+|---|---|
+| A new document | Insert one row for each chunk. |
+| An edited document | Compare the new chunks with the old rows. Insert some rows, update some, delete some, and leave the rest. |
+| A deleted document | Find every row that came from the document, and delete it. |
+
+For an edit or a delete, your code must know which rows each document produced before.
+It therefore needs a record of the earlier runs.
+
+**2. Handle a change to your own code.**
+A new prompt, chunk size or model makes existing rows out of date.
+Your code must find those rows, compute them again, and replace them.
+A new field in a row also changes the table.
+
+**3. Find the changes, completely and quickly.**
+A scan finds every change, but it takes time, so the target is stale between scans.
+Change events, such as file system notifications or a database change feed, arrive immediately. But the pipeline sees them only while it runs.
+A pipeline that needs fresh data needs both, and both must run the same processing logic.
+
+**4. Do not repeat expensive work.**
+The pipeline needs a cache for each embedding and each LLM result, so that unchanged text costs nothing.
+
+**5. Recover from a run that stops halfway.**
+The target is then between two states. Your code must find which writes completed, and finish or repair the rest.
+
+With CocoIndex, your code stays close to the first version. It reads, transforms, and declares the result.
+CocoIndex records what each run did, in a local database. The next run uses that record to do only the work that a change requires.
+
+## What you write
+
+This pipeline builds a search index over a folder of Markdown files.
+It splits each file into chunks, embeds each chunk, and keeps one row for each chunk in a Postgres table.
 
 <Lang only="python">
 
-### Python transformations
-Write transformations in Python with your existing libraries.
-Write batch-style code; CocoIndex tracks dependencies and applies incremental updates in batch and live mode.
+The code is a shortened version of the [text embedding example](https://github.com/cocoindex-io/cocoindex/tree/main/examples/text_embedding).
+It leaves out the imports and the row class. It also leaves out the setup of the Postgres connection (`PG_DB`), the embedding model (`EMBEDDER`) and the text splitter (`_splitter`).
 
 </Lang>
 
 <Lang only="rust">
 
-### Rust transformations
-Write transformations as ordinary async Rust functions with your existing crates.
-Write batch-style code; CocoIndex tracks dependencies and applies incremental updates in batch and live mode.
-Attribute macros add logic tracking, memoization and batching to a function; row types derive their schema.
+The code is from the [text embedding example](https://github.com/cocoindex-io/cocoindex/tree/main/examples/rust/text_embedding).
+It leaves out the imports, the row type and the table setup. It also leaves out the setup of the Postgres connection and the embedding model (`EMBEDDER`).
 
 </Lang>
 
-### Incremental processing
-CocoIndex tracks fine-grained dependencies and recomputes work affected by changes to source data or processing code.
+{/* Rust: examples/rust/text_embedding/src/main.rs (process_chunk and process_file as they are there, without the doc comments; the end of index(), without the comments) */}
+<LangTabs>
+<Fragment slot="python">
 
-### Lineage
-Inspect processing steps, intermediate results, and execution paths to trace how the pipeline produced its output.
+```python title="main.py"
+@coco.fn(memo=True)
+async def process_file(file: FileLike, table: postgres.TableTarget[DocChunk]) -> None:
+    text = await file.read_text()
+    embedder = coco.use_context(EMBEDDER)
+    id_gen = IdGenerator()
+    for chunk in _splitter.split(text, chunk_size=2000, language="markdown"):
+        table.declare_row(
+            row=DocChunk(
+                id=await id_gen.next_id(chunk.text),
+                filename=str(file.file_path.path),
+                text=chunk.text,
+                embedding=await embedder.embed(chunk.text),
+            )
+        )
 
-### Open integration model
-Sources and targets use a standard, open interface.
-<Lang only="python">Use Python models, functions, and libraries in your transformations.</Lang><Lang only="rust">Use Rust crates, models, and functions in your transformations.</Lang>
 
-### Controlled concurrency
-Pipelines run work concurrently with configurable limits and batch requests to external services and models.
+@coco.fn
+async def app_main(sourcedir: pathlib.Path) -> None:
+    table = await postgres.mount_table_target(
+        PG_DB,
+        table_name="doc_chunks",
+        table_schema=await postgres.TableSchema.from_class(DocChunk, primary_key=["id"]),
+    )
+    files = localfs.walk_dir(
+        sourcedir,
+        recursive=True,
+        path_matcher=PatternFilePathMatcher(included_patterns=["**/*.md"]),
+        live=True,
+    )
+    await coco.mount_each(process_file, files.items(), table)
 
-### Recovery
-The engine retries transient failures and resumes from previous progress after interruptions.
 
-### Managed state
-CocoIndex manages change detection, cached results, target state reconciliation, execution concurrency, and backfills.
+app = coco.App("DocSearch", app_main, sourcedir=pathlib.Path("./docs"))
+```
 
-## Incremental data processing
+</Fragment>
+<Fragment slot="rust">
 
-CocoIndex stores state across runs to identify new or changed data.
+```rust
+#[cocoindex::function]
+async fn process_chunk(
+    ctx: &Ctx,
+    chunk: Chunk,
+    text: &str,
+    filename: &str,
+    id_gen: &IdGenerator,
+    table: &postgres::TableTarget,
+) -> Result<()> {
+    let chunk_text = chunk.text(text);
+    let id = i64::try_from(id_gen.next_id(ctx, chunk_text).await?)
+        .map_err(|_| Error::engine("generated id does not fit in BIGINT"))?;
+    table.declare_row(
+        ctx,
+        &DocEmbedding {
+            id,
+            filename: filename.to_string(),
+            chunk_start: chunk.start.char_offset as i32,
+            chunk_end: chunk.end.char_offset as i32,
+            text: chunk_text.to_string(),
+            embedding: ctx.get_key(&EMBEDDER)?.embed(ctx, chunk_text).await?,
+        },
+    )
+}
 
-What incremental processing means:
-- Avoid unnecessarily recomputing work, based on multi-level change detection:
-  - **Component level**: only reprocess source items with changes
-  - **Function level**: within an item's processing, memoize expensive function calls and reuse when possible
-  - **Target level**: apply minimum necessary changes (insertions, updates, deletions) to the target
-- Support multiple mechanisms to capture source changes (CDC, poll-based) out of the box
+#[cocoindex::function(memo, memo_key(table = skip))]
+async fn process_file(ctx: &Ctx, file: &FileEntry, table: &postgres::TableTarget) -> Result<()> {
+    let text = file.read_text().await?;
+    let chunks = RecursiveSplitter::new()?.split_with(
+        &text,
+        RecursiveChunkConfig {
+            chunk_size: CHUNK_SIZE,
+            min_chunk_size: None,
+            chunk_overlap: Some(CHUNK_OVERLAP),
+            language: Some("markdown".to_string()),
+        },
+    );
+    let filename = file.key();
+    let id_gen = IdGenerator::new();
+    ctx.map(chunks, async |chunk| {
+        process_chunk(ctx, chunk, &text, &filename, &id_gen, &table).await
+    })
+    .await?;
+    Ok(())
+}
+```
 
-Use the updated output for serving, training, or feature computation.
+The main function lists the files and runs `process_file` for each one:
+
+```rust
+let files = walk_dir(sourcedir)
+    .recursive(true)
+    .path_matcher(PatternFilePathMatcher::include(["**/*.md"])?)
+    .live()
+    .poll_interval(Duration::from_secs(1));
+ctx.mount_each_live(&"process_file", files, move |ctx, file: FileEntry| {
+    let target_table = target_table.clone();
+    async move { process_file(&ctx, &file, &target_table).await }
+})
+.await
+```
+
+</Fragment>
+</LangTabs>
+
+<Lang only="python">`process_file` is still a loop over the chunks of one file. The last line makes the pipeline an app that the `cocoindex` command can run. </Lang>The code has no logic for the five jobs. A few declarations hand each job to CocoIndex:
+
+1. **Target changes.** `declare_row()` states that a row must [exist in the target](../programming_guide/target_state), and writes nothing yet. <Lang only="python">`mount_table_target()` states the same for the table.</Lang><Lang only="rust">In the full example, `postgres::mount_table_target()` states the same for the table.</Lang> <Lang only="python">`mount_each()`</Lang><Lang only="rust">`mount_each_live()`</Lang> *mounts* `process_file` for each file: CocoIndex calls it once for that file and tracks what it declares. CocoIndex therefore knows which rows belong to which file.
+2. **Code changes.** <Lang only="python">`memo=True`</Lang><Lang only="rust">`memo`</Lang> keeps the rows that `process_file` declared for each file. CocoIndex reuses them while the file and the code are unchanged. When either one changes, it calls `process_file` again.
+3. **Finding changes.** <Lang only="python">`cocoindex update main.py`</Lang><Lang only="rust">`cocoindex update`</Lang> scans the folder and exits. With `-L`, it scans the folder and then [keeps watching](../programming_guide/live_mode). <Lang only="python">`live=True`</Lang><Lang only="rust">`.live()`</Lang> makes the file listing able to watch, and has no effect without `-L`.
+4. **Repeated work.** The built-in `embed()` caches its results, and <Lang only="python">`memo=True`</Lang><Lang only="rust">`memo`</Lang> does the same for your own functions. `IdGenerator` gives each chunk a [stable id](../common_resources/id_generation). An unchanged chunk therefore costs no model call and no write.
+5. **Failures.** One failed file does not stop the other files. After a crash, you start the run again, and it [brings the table to the declared state](../advanced_topics/exception_handlers#interrupted-updates-and-recovery).
+
+## What CocoIndex does when something changes
+
+Two things change over time: the source data and your code.
+Either one can require changes to rows (insert, update, delete) and to the table itself (create, alter, drop).
+CocoIndex works them out from what your functions declare.
+
+The diagrams use the example above with two files, `a.md` and `b.md`.
+Each file has two chunks.
+
+### The source changes
+
+Someone edits `b.md`, and the edit changes its second chunk.
+
+<ComponentWithChunks memoized={true} componentLabel="process_file" scenario={{ rows: [
+  { file: 'a.md', pcStatus: 'cache-ready', chunks: [
+    { label: 'chunk1', vectorLabel: 'vector1', embedStatus: 'cache-ready' },
+    { label: 'chunk2', vectorLabel: 'vector2', embedStatus: 'cache-ready' },
+  ] },
+  { file: 'b.md', fileState: 'updated', pcStatus: 'refreshing', pcState: 'updated', splitState: 'updated', chunks: [
+    { label: 'chunk3', vectorLabel: 'vector3', embedStatus: 'cache-ready' },
+    { label: 'chunk4', vectorLabel: 'vector4', state: 'removed' },
+    { label: 'chunk5', vectorLabel: 'vector5', state: 'new' },
+  ] },
+]}} />
+
+- `a.md` is unchanged, so CocoIndex skips `process_file` for it and keeps its rows.
+- CocoIndex calls `process_file` again for `b.md`.
+- The first chunk of `b.md` has the same text. Its embedding comes from the cache, and only the new chunk goes to the model.
+- When `process_file` finishes, CocoIndex compares the rows that `b.md` declares now with its rows from the last run. It deletes the row of the old chunk and inserts the row of the new chunk. It does not write the other row again.
+
+When someone deletes `b.md`, the listing no longer contains it, and CocoIndex deletes the rows that came from it.
+For a new file, CocoIndex calls `process_file` and inserts the rows.
+
+### Your code changes
+
+You change how `process_file` splits the text.
+With the new rule, `a.md` still splits into the same chunks, and `b.md` splits into different chunks.
+
+<ComponentWithChunks memoized={true} componentLabel="process_file" scenario={{ rows: [
+  { file: 'a.md', pcStatus: 'refreshing', pcState: 'updated', splitState: 'updated', chunks: [
+    { label: 'chunk1', vectorLabel: 'vector1', embedStatus: 'cache-ready' },
+    { label: 'chunk2', vectorLabel: 'vector2', embedStatus: 'cache-ready' },
+  ] },
+  { file: 'b.md', pcStatus: 'refreshing', pcState: 'updated', splitState: 'updated', chunks: [
+    { label: 'chunk3', vectorLabel: 'vector3', state: 'removed' },
+    { label: 'chunk4', vectorLabel: 'vector4', state: 'removed' },
+    { label: 'chunk5', vectorLabel: 'vector5', state: 'new' },
+    { label: 'chunk6', vectorLabel: 'vector6', state: 'new' },
+  ] },
+]}} />
+
+- The code of `process_file` changed, so CocoIndex calls it again for both files.
+- `a.md` produces the same chunks as before. CocoIndex reuses their embeddings, and the rows of `a.md` stay as they are.
+- `b.md` produces two different chunks. CocoIndex embeds them, deletes the two old rows, and inserts two new rows.
+
+You write no backfill script for this change.
+
+A code change can also change the table. For a new field in the row, CocoIndex [alters the table](../programming_guide/target_state#what-happens-when-a-targets-schema-changes) and fills the new column.
+
+[Change detection](../programming_guide/function#change-detection) describes what CocoIndex tracks.
+
+## Where it fits
+
+CocoIndex fits a problem that has these properties:
+
+- The output is derived. You can compute it again from the source.
+- The source changes through edits and deletes, as well as through new items.
+- Each item costs time or money to process: an embedding, an LLM call, OCR, or a parser.
+- Readers need current output, or you change the transformation often.
+
+[CocoIndex vs other compute frameworks](https://cocoindex.io/comparison/) shows how it relates to data processing engines, orchestrators and other tools.
+
+## How it runs
+
+- **CocoIndex is an open-source library.** <Lang only="python">`pip install cocoindex` adds it to your project.</Lang><Lang only="rust">The `cocoindex` crate builds into your own binary, with no Python runtime.</Lang> Your code and the engine run in your own process. The license is Apache-2.0.
+- **You operate no server for it.** CocoIndex keeps its record of previous runs in an embedded database, at a [local path](../programming_guide/app#database-path) that you set. Keep that path on storage that persists.
+- **You choose when it runs.** A run processes the changes and exits, so a scheduler can start it. In live mode, the app stays running.
+- **It has no hosted service.** CocoIndex reads your sources and writes your targets from your own process. The library sends [anonymous usage events](../about/telemetry) with no data from your pipeline, and you can turn them off.
+
+The embedded state is on one machine.
+For team deployments with shared state in Postgres, see [CocoIndex Plus](https://cocoindex.io/enterprise/).
 
 <Lang only="rust">
 
@@ -93,5 +366,6 @@ The crate is not on crates.io yet; [Installation](./installation) shows how to d
 
 ## Next steps
 
-- [Install CocoIndex](./installation) and follow the [Quickstart](./quickstart) to build your first pipeline
-- Read [Core Concepts](../programming_guide/core_concepts) for the mental model behind CocoIndex
+- <Lang only="python">[Quickstart](./quickstart)</Lang><Lang only="rust">[Quickstart](./rust_quickstart)</Lang>: build a first app, change its input, and see what runs again.
+- [Core concepts](../programming_guide/core_concepts): the concepts behind this page, with diagrams.
+- [How CocoIndex works](https://cocoindex.io/blogs/how-cocoindex-works/): one example app, followed through each primitive, with timings on 1,000 files.
