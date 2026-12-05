@@ -26,6 +26,8 @@ const canonical = new URL(`${base}/`, SITE_URL).toString();
 
 // Start here: labels and slugs match the sidebar exactly.
 const start = [
+  { slug: 'getting_started/overview', label: 'Why CocoIndex', meta: 'Introduction',
+    body: 'The problem CocoIndex solves, the code you write, what it does when data or code changes, and where it fits.' },
   { slug: 'getting_started/quickstart', label: 'Quickstart', meta: 'Tutorial',
     body: 'Build one pipeline end to end: convert PDFs to Markdown, change a file, and watch only that file reprocess.' },
   { slug: 'getting_started/installation', label: 'Installation', meta: 'Setup',
@@ -170,7 +172,7 @@ app.update_blocking()`;
         <section class="dh-sec" aria-labelledby="dh-start">
           <div class="dh-head">
             <h2 id="dh-start">Start here</h2>
-            <p>Start with installation, a first pipeline, the core concepts, or the AI coding agent skill.</p>
+            <p>Start with why CocoIndex exists, then a first pipeline, installation, the core concepts, or the AI coding agent skill.</p>
           </div>
           <ul class="dh-list">
             {start.map((c) => (

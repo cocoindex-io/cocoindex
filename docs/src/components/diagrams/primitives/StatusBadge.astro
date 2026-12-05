@@ -44,7 +44,9 @@ const checkD = `M ${-r * 0.45} 0 L ${-r * 0.1} ${r * 0.35} L ${r * 0.5} ${-r * 0
     <g>
       <title>refreshing — re-executing</title>
       <circle class="dg-status-bg" cx="0" cy="0" r={r} />
-      {/* spinning arrow: a 3/4 circular arc with a triangular arrowhead */}
+      {/* spinning arrow: a 3/4 circular arc that runs clockwise from 6 o'clock
+          to 3 o'clock, with a triangular arrowhead at its end. The head points
+          down, into the open quarter, so that the still badge reads as an arrow. */}
       <g class="dg-status-spin">
         <path
           class="dg-status-mark"
@@ -55,7 +57,7 @@ const checkD = `M ${-r * 0.45} 0 L ${-r * 0.1} ${r * 0.35} L ${r * 0.5} ${-r * 0
         />
         <polygon
           class="dg-status-mark"
-          points={`${r * 0.82},${r * 0.15} ${r * 0.28},${r * 0.15} ${r * 0.55},${-r * 0.3}`}
+          points={`${r * 0.92},${-r * 0.14} ${r * 0.18},${-r * 0.14} ${r * 0.55},${r * 0.44}`}
         />
       </g>
     </g>

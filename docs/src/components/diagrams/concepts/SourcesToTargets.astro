@@ -1,0 +1,83 @@
+---
+/** Overview of `Target = F(Source)`: many kinds of source feed the functions
+   that the reader writes, and the result lands in many kinds of target. The
+   kinds follow the groups of the connectors index, which lists the chat source
+   (Discord) and the document target (Google Docs) for the Python SDK only. */
+import DiagramFrame from '../primitives/DiagramFrame.astro';
+import DataBox from '../primitives/DataBox.astro';
+import LogicBox from '../primitives/LogicBox.astro';
+import TargetBullet from '../primitives/TargetBullet.astro';
+import FlowArrow from '../primitives/FlowArrow.astro';
+
+interface Props {
+  /** The language of the reader's functions: it names the center box and
+     selects the kinds that its SDK has connectors for. */
+  language: 'Python' | 'Rust';
+}
+const { language } = Astro.props;
+const python = language === 'Python';
+
+const SOURCES = [
+  'Files and codebases', 'Object stores', 'Google Drive', 'Databases', 'Message streams',
+  ...(python ? ['Chat'] : []),
+];
+const TARGETS = [
+  'Relational databases', 'Data warehouses', 'Vector databases',
+  'Graph databases', 'Message streams', python ? 'Files and documents' : 'Files',
+];
+
+// ─── Layout ────────────────────────────────────────
+const VB_W = 720;
+const PAD_X = 16;
+const HEAD_H = 30;                 // column headings
+const ROW_H = 28, ROW_GAP = 10;
+const COL_W = 176;
+const ROWS = Math.max(SOURCES.length, TARGETS.length);
+const COL_H = ROWS * ROW_H + (ROWS - 1) * ROW_GAP;
+const TOP = HEAD_H + 6;
+const VB_H = TOP + COL_H + 14;
+
+const SRC_X = PAD_X;
+const TGT_X = VB_W - PAD_X - COL_W;
+const F_W = 176, F_H = 96;
+const F_X = (VB_W - F_W) / 2;
+const F_Y = TOP + (COL_H - F_H) / 2;
+
+// A column with fewer rows than the other is centered against it. The three
+// headings stay on one line.
+const colDY = (n: number) => (ROWS - n) * (ROW_H + ROW_GAP) / 2;
+const rowCY = (i: number, n: number) => TOP + colDY(n) + i * (ROW_H + ROW_GAP) + ROW_H / 2;
+// The lines meet the center box along its edge, spread so that they do not pile up.
+const EDGE_PAD = 14;
+const edgeY = (i: number, n: number) => F_Y + EDGE_PAD + (i * (F_H - 2 * EDGE_PAD)) / (n - 1);
+const bend = (x1: number, y1: number, x2: number, y2: number) => {
+  const mx = (x1 + x2) / 2;
+  return `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+};
+---
+<DiagramFrame
+  viewBox={`0 0 ${VB_W} ${VB_H}`}
+  maxWidth={720}
+  title="Sources, your functions, and targets"
+  desc={`Sources (${SOURCES.join(', ')}) feed the ${language} functions that you write. Their result goes to targets (${TARGETS.join(', ')}).`}
+>
+  <text class="dg-label dg-label--caps" x={SRC_X + COL_W / 2} y={HEAD_H / 2}>Sources</text>
+  <text class="dg-label dg-label--caps" x={VB_W / 2} y={HEAD_H / 2}>Your code</text>
+  <text class="dg-label dg-label--caps" x={TGT_X + COL_W / 2} y={HEAD_H / 2}>Targets</text>
+
+  {SOURCES.map((label, i) => (
+    <g>
+      <DataBox x={SRC_X} y={rowCY(i, SOURCES.length) - ROW_H / 2} w={COL_W} h={ROW_H} label={label} />
+      <FlowArrow d={bend(SRC_X + COL_W, rowCY(i, SOURCES.length), F_X, edgeY(i, SOURCES.length))} />
+    </g>
+  ))}
+
+  <LogicBox x={F_X} y={F_Y} w={F_W} h={F_H} label={`F\n${language} functions\nthat you write`} />
+
+  {TARGETS.map((label, j) => (
+    <g>
+      <FlowArrow d={bend(F_X + F_W, edgeY(j, TARGETS.length), TGT_X, rowCY(j, TARGETS.length))} />
+      <TargetBullet x={TGT_X} y={rowCY(j, TARGETS.length) - ROW_H / 2} w={COL_W} h={ROW_H} label={label} />
+    </g>
+  ))}
+</DiagramFrame>

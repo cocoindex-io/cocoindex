@@ -5,6 +5,7 @@ description: >
   and watch incremental processing only reprocess files that actually changed.
 languages: [python]
 ---
+import Formula from '/src/components/Formula.astro';
 import AppExample from '/src/components/diagrams/concepts/AppExample.astro';
 import FileProcess from '/src/components/diagrams/concepts/FileProcess.astro';
 import ComponentsFanout from '/src/components/diagrams/concepts/ComponentsFanout.astro';
@@ -24,11 +25,17 @@ Build an app that converts PDF files to Markdown and saves them to a local direc
 2. Convert each file to Markdown using Docling
 3. Save the Markdown files to an output directory (as **target states**)
 
-You declare the transformation logic with native Python without worrying about changes.
+You write the transformation as ordinary Python functions. You write no code for updates or deletes.
 
-Think: **target_state = transformation(source_state)**
+<Formula>
 
-When your source data is updated, or your processing logic is changed (for example, switching parsers or tweaking conversion settings), CocoIndex reprocesses the affected files and updates their Markdown output.
+**Target = F(Source)**
+
+</Formula>
+
+When a PDF changes, CocoIndex converts it again and updates its Markdown output.
+When you change the code of the transformation, CocoIndex does the same for every PDF.
+[Why CocoIndex](./overview) describes the problem that this solves.
 
 ## Setup
 
@@ -57,6 +64,8 @@ When your source data is updated, or your processing logic is changed (for examp
     ```bash
     echo "COCOINDEX_DB=./cocoindex.db" > .env
     ```
+
+    CocoIndex records each run in this [database](../programming_guide/app#database-path). The next run compares against that record to find what changed.
 
 ## Define the app
 
@@ -109,7 +118,7 @@ def process_file(
 ```
 
 - **`localfs.File`** — A file object returned by `localfs.walk_dir()`, implementing the [`FileLike`](../common_resources/data_types#filelike) base class. See the [localfs connector](../connectors/localfs) for full details.
-- **`memo=True`** — Caches results; unchanged files are skipped on re-runs
+- **`memo=True`** — Reuses the result of the last run. CocoIndex skips this function for a file when the file's content and the function's code are both unchanged. See [memoization](../programming_guide/function#memoization).
 - **`localfs.declare_file()`** — Declares a file [target state](../programming_guide/target_state); auto-deleted if source is removed. See [localfs as target](../connectors/localfs#as-target) for the full API.
 
 
@@ -165,6 +174,17 @@ CocoIndex will:
 1. Create the `out/` directory
 2. Convert each PDF in `pdf_files/` to Markdown in `out/`
 
+The first run also downloads Docling's models, so it takes longer than later runs.
+The run ends with a summary. With two PDFs in `pdf_files/`, the summary is:
+
+```text
+✓ Done in 1m 30s
+  ✓ app_main      1 added
+  ✓ process_file  2 added
+```
+
+Each line reports one function. `app_main` ran one time, and `process_file` ran one time for each PDF.
+
 Check the output:
 
 ```bash
@@ -174,36 +194,92 @@ ls out/
 
 ## Incremental updates
 
-The power of CocoIndex is **incremental processing**. Try these:
+Each run does only the work that a change requires. This is **incremental processing**.
+Make each change below, then run the same command again:
+
+```bash
+cocoindex update main.py
+```
+
+The summaries below are from a run that started with two PDFs. Your counts can differ.
+
+**Change nothing:**
+
+```text
+✓ Done in <0.1s
+  ✓ app_main      1 reprocessed
+  ✓ process_file  2 unchanged
+```
+
+`app_main` runs on every update, because it must list the folder again.
+Both PDFs are unchanged, so CocoIndex converts nothing.
 
 **Add a new file:**
 
-Add a new PDF to `pdf_files/`, then run:
+Add a new PDF to `pdf_files/`.
 
-```bash
-cocoindex update main.py
+```text
+✓ Done in 11.4s
+  ✓ app_main      1 reprocessed
+  ✓ process_file  1 added · 2 unchanged
 ```
 
-Only the new file is processed.
+CocoIndex converts only the new file.
 
 **Modify a file:**
 
-Replace a PDF in `pdf_files/` with an updated version, then run:
+Replace a PDF in `pdf_files/` with an updated version.
 
-```bash
-cocoindex update main.py
+```text
+✓ Done in 9.1s
+  ✓ app_main      1 reprocessed
+  ✓ process_file  1 reprocessed · 2 unchanged
 ```
 
-Only the changed file is reprocessed.
+CocoIndex converts only the changed file again.
 
 **Delete a file:**
 
 ```bash
 rm pdf_files/example.pdf
-cocoindex update main.py
 ```
 
-The corresponding Markdown file is automatically removed.
+```text
+✓ Done in <0.1s
+  ✓ app_main      1 reprocessed
+  ✓ process_file  1 deleted · 2 unchanged
+```
+
+CocoIndex removes the corresponding Markdown file from `out/`.
+You wrote no delete code. `process_file` no longer runs for that PDF, so CocoIndex removes the file that its last run declared.
+
+**Change the code:**
+
+In `process_file`, change the name of the output file:
+
+```python title="main.py"
+    outname = file.file_path.path.stem + ".docling.md"
+```
+
+```text
+✓ Done in 11.3s
+  ✓ app_main      1 reprocessed
+  ✓ process_file  2 reprocessed
+```
+
+The code of `process_file` changed, so CocoIndex runs it again for every PDF.
+The function no longer declares the files with the old names, so CocoIndex removes them:
+
+```bash
+ls out/
+# example.docling.md (example.md is gone)
+```
+
+:::note[What counts as a code change]
+CocoIndex tracks the code of `process_file` itself. A change to a comment does not count.
+A change to a module-level value, such as `_pipeline_options`, does not count either, because CocoIndex does not see it.
+To make CocoIndex track a module-level value, declare it with [`deps`](../programming_guide/function#deps).
+:::
 
 ## Next steps
 
