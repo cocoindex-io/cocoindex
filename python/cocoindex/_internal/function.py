@@ -65,7 +65,13 @@ from .memo_fingerprint import (
     fingerprint_call,
     memo_fingerprint,
 )
-from .runner import Runner
+from .runner import (
+    Runner,
+    GPUShare,
+    held_share,
+    on_held_share,
+    runner_for_current_call,
+)
 from .runner import in_subprocess as _in_subprocess
 from .serde import (
     DeserializeFn,
@@ -1814,15 +1820,15 @@ class AsyncFunction(Function[P, R_co]):
         if not self._batching:
             # A runner's body serves one call, so it runs in this call's task, as
             # the body of a function without a runner does.
-            runner = self._runner
-            assert runner is not None
+            assert self._runner is not None
+            call_runner = runner_for_current_call(self._runner)
             bound_fn_obj = self.__get__(self_obj)
             if self._orig_async_fn is not None:
-                result = await runner.run(
+                result = await call_runner.run(
                     bound_fn_obj._execute_orig_async_fn, *actual_args, **kwargs
                 )
             else:
-                result = await runner.run_sync_fn(
+                result = await call_runner.run_sync_fn(
                     bound_fn_obj._execute_orig_sync_fn, *actual_args, **kwargs
                 )
             _deadline_checkpoint()
@@ -1835,9 +1841,17 @@ class AsyncFunction(Function[P, R_co]):
         extra_kwargs = dict(kwargs)
 
         caller_ctx = _context_var.get(None)
+        runner = (
+            runner_for_current_call(self._runner) if self._runner is not None else None
+        )
         batcher_key, batcher = self._acquire_batcher(
             async_ctx,
             caller_ctx._env if caller_ctx is not None else None,
+            # Without a runner, the body runs on the GPU share its calls were
+            # made on, if any. A runner is a GPU runner, and takes its own share
+            # out of the caller's (see `runner_for_current_call`).
+            held_share() if runner is None else None,
+            runner,
             self_obj,
             extra_args,
             extra_kwargs,
@@ -1865,6 +1879,7 @@ class AsyncFunction(Function[P, R_co]):
 
     def _create_batch_runner_fn(
         self,
+        runner: Runner | None,
         self_obj: Any,
         extra_args: tuple[Any, ...],
         extra_kwargs: dict[str, Any] | None = None,
@@ -1877,13 +1892,13 @@ class AsyncFunction(Function[P, R_co]):
         if extra_kwargs is None:
             extra_kwargs = {}
 
-        if self._runner is not None:
+        if runner is not None:
             # Choose appropriate callable and runner method based on underlying fn type
             bound_fn_obj = self.__get__(self_obj)
             batch_callable, runner_run = (
-                (bound_fn_obj._execute_orig_async_fn, self._runner.run)
+                (bound_fn_obj._execute_orig_async_fn, runner.run)
                 if self._orig_async_fn is not None
-                else (bound_fn_obj._execute_orig_sync_fn, self._runner.run_sync_fn)
+                else (bound_fn_obj._execute_orig_sync_fn, runner.run_sync_fn)
             )
 
             async def runner_batch_fn_async(inputs: list[Any]) -> list[R_co]:
@@ -1932,23 +1947,42 @@ class AsyncFunction(Function[P, R_co]):
     def _get_batcher_key(
         self,
         env: Environment | None,
+        gpu_share: GPUShare | None,
+        runner: Runner | None,
         self_obj: Any,
         extra_args: tuple[Any, ...],
         extra_kwargs: tuple[tuple[str, Any], ...],
     ) -> object:
-        """Key for batcher lookup. With ``env`` None, also the key of the queue
-        the function's batchers for ``self_obj`` and these extra arguments share
-        (see `_queues`)."""
+        """Key for batcher lookup. With ``env`` and ``runner`` None, also the
+        key of the queue the function's batchers on ``gpu_share``, for
+        ``self_obj`` and these extra arguments, share (see `_queues`)."""
         env_id = id(env) if env is not None else None
         if self_obj is not None:
-            return (id(self._any_fn), env_id, id(self_obj), extra_args, extra_kwargs)
+            return (
+                id(self._any_fn),
+                env_id,
+                gpu_share,
+                runner,
+                id(self_obj),
+                extra_args,
+                extra_kwargs,
+            )
         else:
-            return (id(self._any_fn), env_id, extra_args, extra_kwargs)
+            return (
+                id(self._any_fn),
+                env_id,
+                gpu_share,
+                runner,
+                extra_args,
+                extra_kwargs,
+            )
 
     def _acquire_batcher(
         self,
         async_ctx: core.AsyncContext,
         env: Environment | None,
+        gpu_share: GPUShare | None,
+        runner: Runner | None,
         self_obj: Any,
         extra_args: tuple[Any, ...] = (),
         extra_kwargs: dict[str, Any] | None = None,
@@ -1963,17 +1997,28 @@ class AsyncFunction(Function[P, R_co]):
         component, only with other such calls: a batched body reads context
         values from its calls' environment.
 
+        ``gpu_share`` is the GPU share a call to a function without a runner is
+        made on, if any: the body runs on it, so a GPU function the body calls
+        takes its share out of it. Calls on different shares never share a
+        batch, nor a queue: a batch on one share must never wait behind one on
+        another, which may be waiting for the GPU the first share holds.
+        ``runner`` is the runner the call runs on, from
+        `runner_for_current_call`: a GPU function called inside another gets a
+        batcher of its own on its caller's share.
+
         The caller MUST pair this with `_release_batcher(batcher_key)` once its
         `batcher.run()` completes, so the batcher is dropped when idle.
         """
         if extra_kwargs is None:
             extra_kwargs = {}
         extra_kwargs_key = tuple(sorted(extra_kwargs.items()))
-        batcher_key = self._get_batcher_key(env, self_obj, extra_args, extra_kwargs_key)
+        batcher_key = self._get_batcher_key(
+            env, gpu_share, runner, self_obj, extra_args, extra_kwargs_key
+        )
         with self._batchers_lock:
             slot = self._batchers.get(batcher_key, None)
             if slot is None:
-                if self._runner is not None:
+                if runner is not None:
                     # Share the runner's queue, so the batches of every function
                     # on the runner aggregate and run one after another.
                     #
@@ -1986,7 +2031,9 @@ class AsyncFunction(Function[P, R_co]):
                     slot = _BatcherSlot(
                         self._create_batcher(
                             async_ctx,
-                            self._runner.get_queue(),
+                            runner.get_queue(),
+                            None,
+                            runner,
                             self_obj,
                             extra_args,
                             extra_kwargs,
@@ -1996,16 +2043,22 @@ class AsyncFunction(Function[P, R_co]):
                 else:
                     # Batchers that differ only in the environment share one
                     # queue, so `max_in_flight` bounds the function's batches
-                    # wherever its calls come from.
+                    # wherever its calls come from, on each GPU share.
                     queue_key = self._get_batcher_key(
-                        None, self_obj, extra_args, extra_kwargs_key
+                        None, gpu_share, None, self_obj, extra_args, extra_kwargs_key
                     )
                     queue_slot = self._queues.get(queue_key)
                     new_queue_slot = queue_slot is None
                     if queue_slot is None:
                         queue_slot = _QueueSlot()
                     batcher = self._create_batcher(
-                        async_ctx, queue_slot.queue, self_obj, extra_args, extra_kwargs
+                        async_ctx,
+                        queue_slot.queue,
+                        gpu_share,
+                        None,
+                        self_obj,
+                        extra_args,
+                        extra_kwargs,
                     )
                     # Counted only once the batcher exists, so a failure above
                     # leaves no queue behind.
@@ -2051,12 +2104,14 @@ class AsyncFunction(Function[P, R_co]):
         self,
         async_ctx: core.AsyncContext,
         queue: core.BatchQueue,
+        gpu_share: GPUShare | None,
+        runner: Runner | None,
         self_obj: Any,
         extra_args: tuple[Any, ...],
         extra_kwargs: dict[str, Any],
     ) -> core.Batcher[Any, R_co]:
         batch_runner_fn = self._create_batch_runner_fn(
-            self_obj, extra_args, extra_kwargs
+            runner, self_obj, extra_args, extra_kwargs
         )
         options = core.BatchingOptions(
             max_batch_size=self._max_batch_size,
@@ -2072,9 +2127,12 @@ class AsyncFunction(Function[P, R_co]):
             async_body = batch_runner_fn
 
             async def run_async(calls: list[_BatchCall]) -> list[Any]:
-                with _batch_body_frame(
-                    calls, propagate_children_fn_logic=propagate
-                ) as items:
+                with (
+                    on_held_share(gpu_share),
+                    _batch_body_frame(
+                        calls, propagate_children_fn_logic=propagate
+                    ) as items,
+                ):
                     return await async_body(items)  # type: ignore[no-any-return]
 
             return core.Batcher.new_async(
@@ -2083,9 +2141,12 @@ class AsyncFunction(Function[P, R_co]):
         sync_body = batch_runner_fn
 
         def run_sync(calls: list[_BatchCall]) -> list[Any]:
-            with _batch_body_frame(
-                calls, propagate_children_fn_logic=propagate
-            ) as items:
+            with (
+                on_held_share(gpu_share),
+                _batch_body_frame(
+                    calls, propagate_children_fn_logic=propagate
+                ) as items,
+            ):
                 return sync_body(items)  # type: ignore[return-value]
 
         return core.Batcher.new_sync(

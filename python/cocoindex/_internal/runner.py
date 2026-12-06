@@ -11,6 +11,7 @@ Configure the GPU pool size via the COCOINDEX_NUM_GPUS environment variable
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import os
 import pickle
@@ -20,6 +21,7 @@ from abc import ABC, abstractmethod
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextvars import Context, ContextVar, copy_context
+from collections.abc import Iterator
 from typing import Any, Callable, Coroutine, NamedTuple, TypeVar, ParamSpec
 
 from . import core
@@ -214,12 +216,21 @@ def _execute_in_subprocess(payload_bytes: bytes) -> bytes:
     fn, args, kwargs, gpu_ids, fraction = pickle.loads(payload_bytes)
     # ContextVars do not cross a process boundary, so the parent's assignment
     # travels in the payload and is re-established here.
-    _current_gpus.set(gpu_ids)
-    _current_gpu_fraction.set(fraction)
-    result = fn(*args, **kwargs)
-    # Handle async callables (functions or callable objects with async __call__)
-    if asyncio.iscoroutine(result):
-        result = asyncio.run(result)
+    released = threading.Event()
+    share = GPUShare(gpu_ids, fraction, released.set)
+    token = _current_share.set(share)
+    try:
+        result = fn(*args, **kwargs)
+        # Handle async callables (functions or callable objects with async __call__)
+        if asyncio.iscoroutine(result):
+            result = asyncio.run(result)
+    finally:
+        _current_share.reset(token)
+        share.finish()
+        # The parent gives the GPU back once this call returns, so return only
+        # once no call taken out of the share, such as a sync body still on
+        # its thread, is running.
+        released.wait()
     return pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL)
 
 
@@ -312,46 +323,219 @@ def in_subprocess() -> bool:
 
 
 # ============================================================================
-# GPU identity propagation
+# GPU shares
 # ============================================================================
 
-_current_gpus: ContextVar[list[int]] = ContextVar("coco_current_gpus", default=[])
-_current_gpu_fraction: ContextVar[float | None] = ContextVar(
-    "coco_current_gpu_fraction", default=None
+
+class GPUShare:
+    """The GPU capacity a running GPU call holds.
+
+    A GPU function called inside another takes its share out of its caller's
+    (`take`), not from the pool: the pool would never grant it one while its
+    caller holds a share and waits for it. Within a share, as within a GPU,
+    the calls taken out of it run only as far as its capacity allows.
+
+    The share goes back once its call has finished and so have the calls taken
+    out of it (`finish`): a call that outlives its caller, such as a sync body
+    still on its thread after its caller was cancelled, keeps the GPU.
+    """
+
+    gpu_ids: list[int]
+    fraction: float
+    _release: Callable[[], None]
+    _lock: threading.Lock
+    _finished: bool
+    _taken: int
+    # The calls taken out of this share, in units of this share: 1.0 is all of it.
+    _nested_pool: core.GPUPool | None
+    _nested_runners: dict[GPURunner, _NestedGPURunner]
+
+    def __init__(
+        self, gpu_ids: list[int], fraction: float, release: Callable[[], None]
+    ) -> None:
+        self.gpu_ids = gpu_ids
+        self.fraction = fraction
+        self._release = release
+        self._lock = threading.Lock()
+        self._finished = False
+        self._taken = 0
+        self._nested_pool = None
+        self._nested_runners = {}
+
+    @property
+    def finished(self) -> bool:
+        return self._finished
+
+    def nested_runner(self, runner: GPURunner) -> _NestedGPURunner:
+        """The runner for `runner`'s calls made on this share. One per runner,
+        so its batched functions share one batch queue on this share, as they
+        share the runner's on the pool."""
+        with self._lock:
+            nested = self._nested_runners.get(runner)
+            if nested is None:
+                nested = self._nested_runners[runner] = _NestedGPURunner(self, runner)
+            return nested
+
+    async def take(self, fraction: float) -> GPUShare | None:
+        """A share of ``fraction`` of a GPU out of this one, once it has room;
+        ``None`` if this share's call has finished, so it no longer holds one."""
+        with self._lock:
+            if self._nested_pool is None:
+                self._nested_pool = core.GPUPool(num_gpus=1)
+            nested_pool = self._nested_pool
+        if not self.hold():
+            return None
+        portion = fraction / self.fraction
+        try:
+            await nested_pool.acquire(portion)
+        except BaseException:
+            self.give_back()
+            raise
+
+        def release() -> None:
+            try:
+                nested_pool.release(0, portion)
+            finally:
+                self.give_back()
+
+        return GPUShare(self.gpu_ids, fraction, release)
+
+    def hold(self) -> bool:
+        """Keep this share from going back until `give_back`; ``False`` if its
+        call has already finished, so it no longer holds one."""
+        with self._lock:
+            if self._finished:
+                return False
+            self._taken += 1
+            return True
+
+    def finish(self) -> None:
+        """Mark this share's call finished; the share goes back once no call
+        taken out of it is running."""
+        with self._lock:
+            self._finished = True
+            done = self._taken == 0
+        if done:
+            self._release()
+
+    def give_back(self) -> None:
+        """Undo one `hold`; the share goes back if its call has finished and
+        this was the last hold."""
+        with self._lock:
+            self._taken -= 1
+            done = self._finished and self._taken == 0
+        if done:
+            self._release()
+
+
+_current_share: ContextVar[GPUShare | None] = ContextVar(
+    "coco_current_gpu_share", default=None
 )
 
 
 def current_gpu() -> int | None:
     """Return the first physical GPU id assigned to the current call, or None."""
-    gpus = _current_gpus.get()
-    return gpus[0] if gpus else None
+    share = _current_share.get()
+    return share.gpu_ids[0] if share is not None else None
 
 
 def current_gpus() -> list[int]:
     """Return the physical GPU ids assigned to the current call."""
-    return list(_current_gpus.get())
+    share = _current_share.get()
+    return list(share.gpu_ids) if share is not None else []
 
 
 def current_gpu_fraction() -> float | None:
     """Return the fractional GPU amount assigned to the current call, or None."""
-    return _current_gpu_fraction.get()
+    share = _current_share.get()
+    return share.fraction if share is not None else None
 
 
-def _run_with_gpu_context(
-    gpu_ids: list[int],
-    fraction: float,
+def held_share() -> GPUShare | None:
+    """The GPU share the current call holds, if its call is still running."""
+    share = _current_share.get()
+    return share if share is not None and not share.finished else None
+
+
+def runner_for_current_call(runner: Runner) -> Runner:
+    """The runner a call to a function on ``runner`` made here runs on.
+
+    A GPU function called inside another runs on a share taken out of its
+    caller's: of the fraction it asks for, or all of its caller's share if
+    that is smaller.
+    """
+    if not isinstance(runner, GPURunner):
+        return runner
+    held = held_share()
+    return held.nested_runner(runner) if held is not None else runner
+
+
+@contextlib.contextmanager
+def on_held_share(share: GPUShare | None) -> Iterator[None]:
+    """Run on ``share``, if its call is still running, and hold it meanwhile.
+
+    A batched function without a runner runs its body on the share its calls
+    were made on, so a GPU function the body calls takes its share out of that
+    one, and the share stays held until the body finishes, as it does for a
+    call taken out of it.
+    """
+    held = share is not None and share.hold()
+    token = _current_share.set(share if held else None)
+    try:
+        yield
+    finally:
+        _current_share.reset(token)
+        if held:
+            assert share is not None
+            share.give_back()
+
+
+async def _run_on_share(
+    share: GPUShare,
+    fn: Callable[..., Coroutine[Any, Any, R]],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> R:
+    token = _current_share.set(share)
+    try:
+        return await fn(*args, **kwargs)
+    finally:
+        _current_share.reset(token)
+        share.finish()
+
+
+def _call_on_share(
+    share: GPUShare, fn: Callable[..., R], /, *args: Any, **kwargs: Any
+) -> R:
+    token = _current_share.set(share)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _current_share.reset(token)
+
+
+async def _run_sync_on_share(
+    share: GPUShare,
+    executor: ThreadPoolExecutor,
     fn: Callable[..., R],
     /,
     *args: Any,
     **kwargs: Any,
 ) -> R:
-    tok_gpus = _current_gpus.set(gpu_ids)
-    tok_frac = _current_gpu_fraction.set(fraction)
+    """Run a sync body on ``executor``, in a copy of the caller's context (as
+    ``asyncio.to_thread`` does), so it runs in its caller's context as an async
+    body does."""
+    call = functools.partial(_call_on_share, share, fn, *args, **kwargs)
     try:
-        return fn(*args, **kwargs)
-    finally:
-        _current_gpus.reset(tok_gpus)
-        _current_gpu_fraction.reset(tok_frac)
+        future = executor.submit(copy_context().run, call)
+    except BaseException:
+        share.finish()
+        raise
+    # As in subprocess mode: a started thread cannot be interrupted, so the share goes
+    # back when the thread finishes, not when this call returns or is cancelled.
+    future.add_done_callback(lambda _: share.finish())
+    return await asyncio.wrap_future(future)
 
 
 # ============================================================================
@@ -482,14 +666,8 @@ class GPURunner(Runner):
                 *args,
                 **kwargs,
             )
-        tok_gpus = _current_gpus.set(gpu_ids)
-        tok_frac = _current_gpu_fraction.set(self._fraction)
-        try:
-            return await fn(*args, **kwargs)
-        finally:
-            _current_gpus.reset(tok_gpus)
-            _current_gpu_fraction.reset(tok_frac)
-            assignment.release()
+        share = GPUShare(gpu_ids, self._fraction, assignment.release)
+        return await _run_on_share(share, fn, *args, **kwargs)
 
     async def run_sync_fn(
         self, fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs
@@ -498,8 +676,7 @@ class GPURunner(Runner):
 
         Acquires a GPU from the pool, sets current GPU context, then:
         - In-process (default): offloads to the dedicated GPU thread pool, in a
-          copy of the caller's context (as ``asyncio.to_thread`` does), so a
-          sync body runs in its caller's context as an async one does.
+          copy of the caller's context.
         - Subprocess mode: via execute_in_subprocess.
         """
         assignment = await self._acquire_gpu()
@@ -513,18 +690,47 @@ class GPURunner(Runner):
                 *args,
                 **kwargs,
             )
-        call = functools.partial(
-            _run_with_gpu_context, gpu_ids, self._fraction, fn, *args, **kwargs
+        share = GPUShare(gpu_ids, self._fraction, assignment.release)
+        return await _run_sync_on_share(
+            share, self._get_gpu_executor(), fn, *args, **kwargs
         )
-        try:
-            future = self._get_gpu_executor().submit(copy_context().run, call)
-        except BaseException:
-            assignment.release()
-            raise
-        # As in subprocess mode: a started thread cannot be interrupted, so the GPU goes
-        # back when the thread finishes, not when this call returns or is cancelled.
-        future.add_done_callback(lambda _: assignment.release())
-        return await asyncio.wrap_future(future)
+
+
+class _NestedGPURunner(Runner):
+    """Runs the calls a GPU function makes, inside another GPU function, to a
+    function on ``runner``: each on a share taken out of the caller's, of the
+    fraction ``runner`` asks for, or all of the caller's if that is smaller."""
+
+    _share: GPUShare
+    _runner: GPURunner
+    _fraction: float
+
+    def __init__(self, share: GPUShare, runner: GPURunner) -> None:
+        super().__init__()
+        self._share = share
+        self._runner = runner
+        self._fraction = min(runner._fraction, share.fraction)
+
+    async def run(
+        self, fn: Callable[P, Coroutine[Any, Any, R]], *args: P.args, **kwargs: P.kwargs
+    ) -> R:
+        share = await self._share.take(self._fraction)
+        if share is None:
+            # The caller's call has finished since this call was made (a batch
+            # on its share that runs after it returned or was cancelled): take
+            # a share from the pool.
+            return await self._runner.run(fn, *args, **kwargs)
+        return await _run_on_share(share, fn, *args, **kwargs)
+
+    async def run_sync_fn(
+        self, fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs
+    ) -> R:
+        share = await self._share.take(self._fraction)
+        if share is None:
+            return await self._runner.run_sync_fn(fn, *args, **kwargs)
+        return await _run_sync_on_share(
+            share, self._runner._get_gpu_executor(), fn, *args, **kwargs
+        )
 
 
 GPU = GPURunner(fraction=1.0)
