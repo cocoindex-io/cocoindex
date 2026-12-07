@@ -246,7 +246,7 @@ ctx.mount_each_live(&"entries", lm.clone(), process_entry).await?; // consumer s
 
 ### `localfs` — file watching with `LiveMapView`
 
-The [`localfs`](../connectors/localfs) connector supports live mode via <Lang only="python">`walk_dir(..., live=True)`, which watches for file system changes using `watchfiles`</Lang><Lang only="rust">`walk_dir(..).live()`, which watches for file system changes</Lang>:
+The [`localfs`](../connectors/localfs) connector supports live mode via <Lang only="python">`walk_dir(..., live=True)`, which watches for file system changes using `watchdog`</Lang><Lang only="rust">`walk_dir(..).live()`, which watches for file system changes</Lang>:
 
 {/* Rust: examples/rust/text_embedding/src/main.rs */}
 <LangTabs>
@@ -265,6 +265,8 @@ async def app_main(sourcedir: pathlib.Path, outdir: pathlib.Path) -> None:
 app = coco.App(coco.AppConfig(name="FilesTransform"), app_main, sourcedir=..., outdir=...)
 app.update_blocking(live=True)
 ```
+
+A change to a file runs `process_file` again for that file alone, without waiting for other files. Changes are debounced per file: a file is processed once it has gone 100 milliseconds without a change, so a burst of writes leads to one run. The `debounce` and `debounce_max_wait` options of [`walk_dir`](../connectors/localfs#live-file-watching) change that.
 
 </Fragment>
 <Fragment slot="rust">

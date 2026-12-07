@@ -204,6 +204,8 @@ def walk_dir(
     recursive: bool = False,
     path_matcher: FilePathMatcher | None = None,
     rescan_interval: datetime.timedelta | None = datetime.timedelta(hours=1),
+    debounce: datetime.timedelta | None = datetime.timedelta(milliseconds=100),
+    debounce_max_wait: datetime.timedelta | None = None,
 ) -> DirWalker
 ```
 
@@ -239,6 +241,8 @@ impl LiveDirWalker {
 - `recursive` — If `True`, recursively walk subdirectories.
 - `path_matcher` — Optional filter for files and directories. See [PatternFilePathMatcher](../common_resources/data_types#patternfilepathmatcher).
 - `rescan_interval` — When `live=True`, the interval between periodic full rescans, which recreate the OS-level file watcher and walk the whole directory, as a safety net against events the platform dropped (for example macOS FSEvents silently stopping). Defaults to one hour; `None` disables it. Ignored when `live=False`.
+- `debounce` — When `live=True`, how long a file must go without a change before it is processed, so that a burst of writes to one file is processed once. Each file is timed on its own. Defaults to 100 milliseconds; with `None`, a change is processed as soon as it is seen. Ignored when `live=False`.
+- `debounce_max_wait` — The longest a change waits for its file to go quiet: a file that keeps changing is processed at this interval. Must be at least `debounce`. Defaults to ten times `debounce`. Ignored when `debounce` is `None` or `live=False`.
 
 **Returns:** A `DirWalker` that supports async iteration via `async for`.
 
@@ -414,6 +418,21 @@ files = localfs.walk_dir(
 )
 await coco.mount_each(process_file, files.items(), target)
 ```
+
+A change to a file re-runs that file's component, or removes it when the file is gone. Files are processed side by side, so a file whose component is slow does not hold up the others: up to 1024 changed files at a time, with no more components running at once than the app's [`max_inflight_components`](../advanced_topics/concurrency_control) allows. One file's component runs once at a time: a change that arrives while it runs is processed when that run has finished.
+
+Changes are debounced per file. A file is processed once it has gone `debounce` without a change (100 milliseconds by default), so a burst of writes leads to one run, on the file as it is then, and a file that is written and removed within that time is not processed at all. A file that never goes quiet, such as a log that is appended to all the time, is processed every `debounce_max_wait` (ten times `debounce` by default). Here a file is processed once it has been quiet for 0.3 seconds, and at the latest 2 seconds after its first change:
+
+```python
+files = localfs.walk_dir(
+    logs_dir,
+    live=True,
+    debounce=datetime.timedelta(milliseconds=300),
+    debounce_max_wait=datetime.timedelta(seconds=2),
+)
+```
+
+Every `rescan_interval` (one hour by default) the walker also recreates the OS-level watcher and walks the whole directory, as a safety net against events the platform dropped. It does the same walk when a directory is deleted. Such a walk starts once the files being processed are done, and changes that arrive meanwhile are processed after it.
 
 </Fragment>
 <Fragment slot="rust">
