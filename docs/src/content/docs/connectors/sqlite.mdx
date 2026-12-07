@@ -451,7 +451,7 @@ def TableTarget.declare_index(
 
 **Parameters:**
 
-- `name` — Logical index name (defaults to the column names joined by `_`).
+- `name` — Logical index name (defaults to the column names joined by `_`). Each index of a table needs a name of its own.
 - `columns` — Columns to index, in index order.
 - `unique` — Whether to create a `UNIQUE` index.
 
@@ -490,7 +490,7 @@ def TableTarget.declare_fts_index(
 
 **Parameters:**
 
-- `name` — Name of the FTS5 table. It must be unique among the tables, views and indexes of the database: declare each name on one table only.
+- `name` — Name of the FTS5 table. It must be unique among the tables, views and indexes of the database: declare each name on one table only. If a table of that name exists that is not an external-content FTS5 index, the update fails and that table stays as it is.
 - `columns` — Columns to index. They are the columns of the FTS5 table, in this order.
 - `tokenize` — The tokenizer and its options, as in FTS5's [`tokenize` option](https://www.sqlite.org/fts5.html#tokenizers). For example `"porter unicode61"` (stemming), `"unicode61 remove_diacritics 2 tokenchars '-_'"` (keeps `read_file` and `co-pilot` as one token each) or `"trigram"` (substring matches).
 - `prefix` — Prefix lengths to index, as in FTS5's [`prefix` option](https://www.sqlite.org/fts5.html#prefix_indexes). `prefix=[2, 3]` makes queries such as `ab*` and `abc*` faster.
@@ -511,6 +511,8 @@ table.declare_fts_index(
 ```
 
 **How the index stays in sync.** The index is an [external-content](https://www.sqlite.org/fts5.html#external_content_tables) FTS5 table: it stores the search terms and reads the text from the table, so the text is stored once. Three triggers on the table (`{name}__sync_insert`, `{name}__sync_delete`, `{name}__sync_update`) apply each row change to the index in the transaction that makes the change. A reader never sees a row without its index entry.
+
+The triggers also cover rows that your own code writes to the table, with one exception: SQLite does not fire the delete trigger for a row that `INSERT OR REPLACE` or `REPLACE` replaces, unless the connection has `PRAGMA recursive_triggers=ON`. A writer that replaces rows this way must set it, or the index keeps the terms of the replaced rows.
 
 | When | What CocoIndex does |
 |------|---------------------|
@@ -594,12 +596,13 @@ table.declare_sql_command_attachment(
 )
 ```
 
-Write the setup so that it is safe to run again (`IF NOT EXISTS`, `IF EXISTS`). When CocoIndex rebuilds the table, as for a primary key change, it runs the setup again without the teardown. In a full reprocess it runs the teardown, then the setup. Dropping the table does not run the teardown: SQLite drops the table's own indexes and triggers with it, and anything else the setup created stays.
+Write the setup so that it is safe to run again (`IF NOT EXISTS`, `IF EXISTS`). When CocoIndex rebuilds the table, as for a primary key change, it runs the setup again without the teardown. In a full reprocess, and when a column of the table is removed or changes type, it runs the teardown, then the setup. Dropping the table does not run the teardown: SQLite drops the table's own indexes and triggers with it, and anything else the setup created stays.
 
 #### Attachments and schema changes
 
 - Removing a column also drops the declared indexes and full-text indexes that use it. Stop declaring them in the same update, or declare them on other columns.
 - Changing a column's type rebuilds the declared indexes and full-text indexes that use it.
+- Removing a column or changing its type runs every SQL command attachment of the table again: the teardown, then the setup.
 - With `managed_by="user"`, CocoIndex never drops the table. When you no longer declare the table, its attachments stay as they are, with the table.
 
 </Lang>

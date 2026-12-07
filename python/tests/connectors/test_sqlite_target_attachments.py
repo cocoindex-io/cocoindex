@@ -4,7 +4,6 @@ FTS5 full-text indexes and SQL commands."""
 from __future__ import annotations
 
 import json
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -732,13 +731,135 @@ def test_fts_index_declaration_errors(
     assert _schema_objects(managed_conn) == {"events": "table"}
 
 
+def test_fts_index_follows_null_values(
+    sqlite_db: tuple[sqlite.ManagedConnection, Path],
+) -> None:
+    """A column that goes from NULL to text and back is indexed and removed from the index."""
+    managed_conn, _ = sqlite_db
+    declared = _Declared(
+        rows=[_event("a", "body text", title=None)],
+        attachments=lambda table: table.declare_fts_index(
+            name="events_fts", columns=["title", "body"]
+        ),
+    )
+    app = _make_app(managed_conn, "test_fts_index_follows_null_values", declared)
+    app.update_blocking()
+    assert _match(managed_conn, "title:heading") == []
+
+    declared.rows[0] = _event("a", "body text", title="a heading")
+    app.update_blocking()
+    assert _match(managed_conn, "title:heading") == ["a"]
+    _assert_fts_in_sync(managed_conn)
+
+    declared.rows[0] = _event("a", "body text", title=None)
+    app.update_blocking()
+    assert _match(managed_conn, "title:heading") == []
+    assert _match(managed_conn, "body:text") == ["a"]
+    _assert_fts_in_sync(managed_conn)
+
+
+@pytest.mark.parametrize(
+    ("first", "then"), [("chunks", "docs"), ("docs", "chunks")], ids=["up", "down"]
+)
+def test_fts_index_moves_to_another_table(
+    sqlite_db: tuple[sqlite.ManagedConnection, Path], first: str, then: str
+) -> None:
+    """A name declared on one table, then on another, ends as the index of the other."""
+    managed_conn, _ = sqlite_db
+    indexed_table = first
+
+    async def main() -> None:
+        for table_name in ("chunks", "docs"):
+            table = await sqlite.mount_table_target(
+                SQLITE_DB,
+                table_name,
+                sqlite.TableSchema(_event_columns(), primary_key=["key"]),
+            )
+            table.declare_row(row=_event(table_name, f"text of {table_name}"))
+            if table_name == indexed_table:
+                table.declare_fts_index(name="search", columns=["body"])
+
+    app = _app_of(managed_conn, f"test_fts_index_moves_to_another_table_{first}", main)
+    app.update_blocking()
+    assert _match(managed_conn, "text", fts="search", table=first) == [first]
+
+    indexed_table = then
+    app.update_blocking()
+    assert _match(managed_conn, "text", fts="search", table=then) == [then]
+    assert "content='" + then + "'" in _object_sql(managed_conn, "search")
+    _assert_fts_in_sync(managed_conn, "search")
+    # The table it left takes writes: none of the index's triggers stayed on it.
+    with managed_conn.transaction() as conn:
+        conn.execute(f'UPDATE "{first}" SET body = ?', ("changed",))
+    _assert_fts_in_sync(managed_conn, "search")
+
+
+def test_fts_index_does_not_replace_an_fts_table_with_its_own_text(
+    sqlite_db: tuple[sqlite.ManagedConnection, Path],
+) -> None:
+    """An FTS5 table that is not an index over another table holds data: it is refused."""
+    managed_conn, _ = sqlite_db
+    with managed_conn.transaction() as conn:
+        conn.execute("CREATE VIRTUAL TABLE notes_fts USING fts5(body)")
+        conn.execute("INSERT INTO notes_fts (body) VALUES ('keep me')")
+
+    declared = _Declared(
+        rows=[_event("a", "text")],
+        attachments=lambda t: t.declare_fts_index(name="notes_fts", columns=["body"]),
+    )
+    app = _make_app(
+        managed_conn,
+        "test_fts_index_does_not_replace_an_fts_table_with_its_own_text",
+        declared,
+    )
+    with pytest.raises(RuntimeError, match="Failed to create FTS index 'notes_fts'"):
+        app.update_blocking()
+    with managed_conn.readonly() as conn:
+        assert conn.execute("SELECT body FROM notes_fts").fetchall() == [("keep me",)]
+
+    # No longer declared: it is still not this table's index, and stays.
+    declared.attachments = _no_attachments
+    app.update_blocking()
+    with managed_conn.readonly() as conn:
+        assert conn.execute("SELECT body FROM notes_fts").fetchall() == [("keep me",)]
+
+
+def test_fts_index_replaces_a_hand_made_index_over_the_table(
+    sqlite_db: tuple[sqlite.ManagedConnection, Path],
+) -> None:
+    """An external-content FTS5 table of that name holds no text of its own: the declared index replaces it."""
+    managed_conn, _ = sqlite_db
+    declared = _Declared(rows=[_event("a", "some text")])
+    app = _make_app(
+        managed_conn,
+        "test_fts_index_replaces_a_hand_made_index_over_the_table",
+        declared,
+    )
+    app.update_blocking()
+    with managed_conn.transaction() as conn:
+        # Never built, and nothing keeps it in sync.
+        conn.execute("CREATE VIRTUAL TABLE events_fts USING fts5(body, content=events)")
+    assert _match(managed_conn, "text") == []
+
+    declared.attachments = _body_fts
+    declared.rows.append(_event("b", "more text"))
+    app.update_blocking()
+    assert _match(managed_conn, "text") == ["a", "b"]
+    _assert_fts_in_sync(managed_conn)
+
+
 def test_fts_index_does_not_replace_another_table(
     sqlite_db: tuple[sqlite.ManagedConnection, Path],
 ) -> None:
     """An index named as an existing table that is not an FTS5 table is refused."""
     managed_conn, _ = sqlite_db
     with managed_conn.transaction() as conn:
-        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        # Its definition reads `content = 'events'`, as an index over the
+        # table would, and it is still not one.
+        conn.execute(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, "
+            "content TEXT CHECK (content = 'events'))"
+        )
         conn.execute("INSERT INTO notes (body) VALUES ('keep me')")
 
     declared = _Declared(
@@ -1153,6 +1274,12 @@ def test_sql_command_setup_runs_again_for_a_rebuilt_table_and_a_full_reprocess(
     assert log() == ["setup", "setup", "teardown", "setup"]
     assert _schema_objects(managed_conn)["events_by_seq"] == "index"
 
+    # Removing a column: the teardown, then the setup.
+    del declared.columns["title"]
+    declared.rows = [{"key": "a", "session": "s1", "seq": 1, "body": "x"}]
+    app.update_blocking()
+    assert log() == ["setup", "setup", "teardown", "setup", "teardown", "setup"]
+
 
 def test_attachments_of_a_user_managed_table(
     sqlite_db: tuple[sqlite.ManagedConnection, Path],
@@ -1248,6 +1375,50 @@ def test_failing_sql_command_changes_nothing(
         )
     )
     app = _make_app(managed_conn, "test_failing_sql_command_changes_nothing", declared)
-    with pytest.raises(sqlite3.OperationalError, match="no such table: no_such_table"):
+    with pytest.raises(
+        RuntimeError,
+        match="SQL command attachment 'broken' on SQLite table 'events' failed: "
+        "no such table: no_such_table",
+    ):
         app.update_blocking()
     assert "half_done" not in _schema_objects(managed_conn)
+
+
+def test_renamed_attachments_keep_what_they_stand_for(
+    sqlite_db: tuple[sqlite.ManagedConnection, Path],
+) -> None:
+    """A removed attachment is applied before a declared one that stands for the same object."""
+    managed_conn, _ = sqlite_db
+    view_sql = {
+        "setup_sql": "CREATE VIEW IF NOT EXISTS event_keys AS SELECT key FROM events",
+        "teardown_sql": "DROP VIEW IF EXISTS event_keys",
+    }
+
+    def declare(table: _Table) -> None:
+        table.declare_sql_command_attachment(name="keys", **view_sql)
+        table.declare_index(name="Seq", columns=["seq"])
+        table.declare_fts_index(name="Events_fts", columns=["body"])
+
+    # The same objects, under other names: a new name for the SQL command, and
+    # names that SQLite takes for the same as before, as it ignores case.
+    def redeclare(table: _Table) -> None:
+        table.declare_sql_command_attachment(name="event_keys_view", **view_sql)
+        table.declare_index(name="seq", columns=["seq"])
+        table.declare_fts_index(name="events_fts", columns=["body"])
+
+    declared = _Declared(rows=[_event("a", "some text")], attachments=declare)
+    app = _make_app(
+        managed_conn, "test_renamed_attachments_keep_what_they_stand_for", declared
+    )
+    app.update_blocking()
+
+    declared.attachments = redeclare
+    app.update_blocking()
+    objects = _schema_objects(managed_conn)
+    assert objects["event_keys"] == "view"
+    assert objects["events__index__seq"] == "index"
+    assert objects["events_fts"] == "table"
+    assert _match(managed_conn, "text") == ["a"]
+    declared.rows.append(_event("b", "more text"))
+    app.update_blocking()
+    assert _match(managed_conn, "text") == ["a", "b"]

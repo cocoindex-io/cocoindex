@@ -32,6 +32,7 @@ from typing import (
     Iterator,
     Literal,
     NamedTuple,
+    Protocol,
     Sequence,
 )
 
@@ -456,6 +457,25 @@ _SpecT = TypeVar("_SpecT")
 _AttachmentFingerprint = bytes
 
 
+class _SpecOrDelete(Protocol):
+    @property
+    def spec(self) -> object | None: ...
+
+
+_ActionT = TypeVar("_ActionT", bound=_SpecOrDelete)
+
+
+def _deletes_first(actions: Sequence[_ActionT]) -> list[_ActionT]:
+    """Order a batch of attachment actions so that the deletes apply first.
+
+    A removed attachment and a declared one can stand for one object of the
+    database: a renamed SQL command with the same SQL, names that differ in
+    case only. Applied after the declared one, the delete would remove what it
+    just made.
+    """
+    return sorted(actions, key=lambda action: action.spec is not None)
+
+
 @dataclass(frozen=True, slots=True)
 class _AttachmentAction(Generic[_SpecT]):
     """Action on an attachment that is fully described by its name and spec."""
@@ -571,7 +591,7 @@ class _IndexHandler(_SpecAttachmentHandler[_IndexSpec]):
     ) -> None:
         table_name = _qualified_table_name(self._table_name)
         with self._managed_conn.transaction() as conn:
-            for action in actions:
+            for action in _deletes_first(actions):
                 index_name = _index_name(self._table_name, action.name)
                 if action.spec is None:
                     conn.execute(f'DROP INDEX IF EXISTS "{index_name}"')
@@ -613,6 +633,11 @@ _FTS_TRIGGER_SUFFIXES = (
     _FTS_UPDATE_TRIGGER_SUFFIX,
 )
 
+# The `content` option of an FTS5 table, in the `CREATE VIRTUAL TABLE` statement
+# SQLite stores: the table an external-content index reads its text from.
+_FTS5_CONTENT_OPTION_RE = re.compile(
+    r"""\bcontent\s*=\s*(?:'((?:[^']|'')*)'|"((?:[^"]|"")*)"|(\w+))""", re.IGNORECASE
+)
 _FTS5_TABLE_SQL_RE = re.compile(
     r"\s*CREATE\s+VIRTUAL\s+TABLE\s+.+?\s+USING\s+fts5\s*\(", re.IGNORECASE | re.DOTALL
 )
@@ -636,8 +661,10 @@ def _fts_index_ddl(
 
     The index is an external-content FTS5 table: it stores the terms only and
     reads the text from `table_name`, whose rowid is its rowid. The triggers
-    apply each row change of `table_name` to the index in the same transaction,
-    whoever makes the change.
+    apply each row change of `table_name` to the index in the same transaction.
+    That holds for another writer of the table too, except one that replaces
+    rows (`INSERT OR REPLACE`) without `PRAGMA recursive_triggers`: SQLite then
+    deletes the replaced row without firing the delete trigger.
     """
     table = _qualified_table_name(table_name)
     fts = f'"{fts_name}"'
@@ -682,24 +709,60 @@ def _fts_index_ddl(
     }
 
 
-def _is_fts5_table(conn: sqlite3.Connection, name: str) -> bool:
+def _fts_content_table(conn: sqlite3.Connection, fts_name: str) -> str | None:
+    """The table that the external-content FTS5 table `fts_name` indexes.
+
+    None if `fts_name` is not such a table: it does not exist, is not an FTS5
+    table, or is an FTS5 table that holds its own text (or none at all), which
+    cannot be built again from another table.
+    """
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
-        (name,),
+        (fts_name,),
     ).fetchone()
-    return row is not None and _FTS5_TABLE_SQL_RE.match(row[0] or "") is not None
+    if row is None or not _FTS5_TABLE_SQL_RE.match(row[0] or ""):
+        return None
+    option = _FTS5_CONTENT_OPTION_RE.search(row[0])
+    if option is None:
+        return None
+    single_quoted, double_quoted, bare = option.groups()
+    if single_quoted is not None:
+        content = single_quoted.replace("''", "'")
+    elif double_quoted is not None:
+        content = double_quoted.replace('""', '"')
+    else:
+        content = bare
+    return content or None
 
 
-def _drop_fts_index(conn: sqlite3.Connection, fts_name: str) -> None:
-    """Drop an FTS5 index and its triggers, whichever of them exist.
+def _drop_fts_index(
+    conn: sqlite3.Connection, fts_name: str, *, over: str | None
+) -> None:
+    """Drop the FTS5 index named `fts_name` and its triggers, whichever exist.
 
-    A table of that name that is not an FTS5 table is not the index: it is
-    left alone.
+    With `over`, only what belongs to an index over that table is dropped: the
+    name may by now be the index of another table. With `over=None`, the index
+    is dropped whichever table it is over, to make room for a new one.
+
+    Only an external-content FTS5 table is ever dropped: any other table of
+    that name holds data that is not in the indexed table.
     """
-    for suffix in _FTS_TRIGGER_SUFFIXES:
-        conn.execute(f"DROP TRIGGER IF EXISTS {_quoted(fts_name + suffix)}")
-    if _is_fts5_table(conn, fts_name):
+
+    def in_scope(table_name: str) -> bool:
+        return over is None or table_name.lower() == over.lower()
+
+    content_table = _fts_content_table(conn, fts_name)
+    if content_table is not None and in_scope(content_table):
         conn.execute(f"DROP TABLE {_quoted(fts_name)}")
+    trigger_names = [fts_name + suffix for suffix in _FTS_TRIGGER_SUFFIXES]
+    triggers = conn.execute(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' "
+        "AND name COLLATE NOCASE IN (?, ?, ?)",
+        trigger_names,
+    ).fetchall()
+    for trigger_name, trigger_table in triggers:
+        if in_scope(trigger_table):
+            conn.execute(f"DROP TRIGGER {_quoted(trigger_name)}")
 
 
 def _fts_indexes_over(conn: sqlite3.Connection, table_name: str) -> list[str]:
@@ -719,7 +782,13 @@ def _fts_indexes_over(conn: sqlite3.Connection, table_name: str) -> list[str]:
         fts_name
         for name in trigger_names
         if name.endswith(_FTS_INSERT_TRIGGER_SUFFIX)
-        and _is_fts5_table(conn, fts_name := name[: -len(_FTS_INSERT_TRIGGER_SUFFIX)])
+        and (
+            _fts_content_table(
+                conn, fts_name := name[: -len(_FTS_INSERT_TRIGGER_SUFFIX)]
+            )
+            or ""
+        ).lower()
+        == table_name.lower()
     ]
 
 
@@ -767,16 +836,18 @@ class _FtsIndexHandler(_SpecAttachmentHandler[_FtsIndexSpec]):
         actions: Sequence[_AttachmentAction[_FtsIndexSpec]],
     ) -> None:
         with self._managed_conn.transaction() as conn:
-            for action in actions:
+            for action in _deletes_first(actions):
                 if action.spec is None:
-                    _drop_fts_index(conn, action.name)
+                    _drop_fts_index(conn, action.name, over=self._table_name)
                     continue
                 ddl = _fts_index_ddl(self._table_name, action.name, action.spec)
                 if _stored_sql(conn, ddl.keys()) == ddl:
                     # Already in place, and its triggers have kept it in sync:
                     # the action was for an index that may be missing.
                     continue
-                _drop_fts_index(conn, action.name)
+                # Whatever index has the name goes, also one over another table:
+                # the declaration may have moved here from that table.
+                _drop_fts_index(conn, action.name, over=None)
                 try:
                     for sql in ddl.values():
                         conn.execute(sql)
@@ -840,10 +911,12 @@ class _SqlCommandHandler(coco.TargetHandler[_SqlCommandSpec, _SqlCommandSpec]):
     """
 
     _managed_conn: ManagedConnection
+    _table_name: str
     _sink: coco.TargetActionSink[_SqlCommandAction]
 
-    def __init__(self, managed_conn: ManagedConnection) -> None:
+    def __init__(self, managed_conn: ManagedConnection, table_name: str) -> None:
         self._managed_conn = managed_conn
+        self._table_name = table_name
         self._sink = coco.TargetActionSink[_SqlCommandAction].from_fn(
             self._apply_actions
         )
@@ -852,14 +925,20 @@ class _SqlCommandHandler(coco.TargetHandler[_SqlCommandSpec, _SqlCommandSpec]):
         self, context_provider: ContextProvider, actions: Sequence[_SqlCommandAction]
     ) -> None:
         with self._managed_conn.transaction() as conn:
-            for action in actions:
+            for action in _deletes_first(actions):
                 # The teardown of the previous state, then the setup of the new one.
                 scripts = [action.prev_teardown_sql]
                 if action.spec is not None:
                     scripts.append(action.spec.setup_sql)
                 for script in scripts:
                     for statement in _split_sql_statements(script or ""):
-                        conn.execute(statement)
+                        try:
+                            conn.execute(statement)
+                        except sqlite3.Error as e:
+                            raise RuntimeError(
+                                f"SQL command attachment {action.name!r} on SQLite "
+                                f"table {self._table_name!r} failed: {e}"
+                            ) from e
 
     def reconcile(
         self,
@@ -1040,7 +1119,9 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
             "fts_index": _FtsIndexHandler(
                 self._managed_conn, self._table_name, self._is_virtual_table
             ),
-            "sql_command_attachment": _SqlCommandHandler(self._managed_conn),
+            "sql_command_attachment": _SqlCommandHandler(
+                self._managed_conn, self._table_name
+            ),
         }
 
     def reconcile(
@@ -1180,7 +1261,7 @@ def _drop_table(conn: sqlite3.Connection, table_name: str) -> None:
     reconciled one by one, so it is dropped here.
     """
     for fts_name in _fts_indexes_over(conn, table_name):
-        _drop_fts_index(conn, fts_name)
+        _drop_fts_index(conn, fts_name, over=table_name)
     qualified_name = _qualified_table_name(table_name)
     conn.execute(f"DROP TABLE IF EXISTS {qualified_name}")
 
@@ -1341,7 +1422,7 @@ def _drop_column_dependents(
             row[1] == col_name
             for row in conn.execute(f"PRAGMA table_info({_quoted(fts_name)})")
         ):
-            _drop_fts_index(conn, fts_name)
+            _drop_fts_index(conn, fts_name, over=table_name)
 
 
 def _apply_column_actions(
@@ -1713,7 +1794,8 @@ class TableTarget(
         named ``{table_name}__index__{name}``.
 
         Args:
-            name: Logical index name (defaults to the column names joined by ``_``).
+            name: Logical index name (defaults to the column names joined by
+                ``_``). Each index of a table needs a name of its own.
             columns: Columns to index, in index order.
             unique: Whether the index is a ``UNIQUE`` index. SQLite then rejects
                 a row whose values in ``columns`` another row already has, and
@@ -1792,10 +1874,11 @@ class TableTarget(
         or before re-running setup on change. Each may hold several statements,
         separated by ``;``; they run in one transaction.
 
-        Setup can run again without the teardown having run, after the table is
-        rebuilt or in a full reprocess, so write it to be safe to repeat (for
-        example ``CREATE VIEW IF NOT EXISTS``). Dropping the table does not run
-        the teardown.
+        Setup can run again: without the teardown after the table is rebuilt
+        (as for a primary key change), and after the teardown in a full
+        reprocess or when a column of the table is removed or changes type. So
+        write it to be safe to repeat (for example ``CREATE VIEW IF NOT
+        EXISTS``). Dropping the table does not run the teardown.
 
         Args:
             name: Attachment name (stable identifier).
