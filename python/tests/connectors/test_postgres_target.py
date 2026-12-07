@@ -15,6 +15,7 @@ import uuid
 import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
+from urllib.parse import urlsplit, urlunsplit
 
 if TYPE_CHECKING:
     import asyncpg
@@ -1104,6 +1105,104 @@ async def test_schema_evolution_compatible_changes(pg_env: _PgEnv) -> None:
 
     finally:
         await _drop_table(pool, table_name)
+
+
+@dataclass
+class _Vector3Row:
+    id: str
+    content: str
+    embedding: Annotated[
+        NDArray[np.float32], VectorSchema(dtype=np.dtype(np.float32), size=3)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_schema_evolution_adds_vector_column_without_pgvector(
+    pg_dsn: str, request: pytest.FixtureRequest
+) -> None:
+    """Adding a vector column to an existing table installs pgvector first.
+
+    Uses a database of its own: the module's shared database already has
+    pgvector installed by earlier tests, which would hide the bug.
+    """
+    import asyncpg
+
+    db_name = _unique_name("addvec")
+    admin = await asyncpg.connect(pg_dsn)
+    try:
+        await admin.execute(f'CREATE DATABASE "{db_name}"')
+    finally:
+        await admin.close()
+
+    pool = await asyncpg.create_pool(
+        urlunsplit(urlsplit(pg_dsn)._replace(path=f"/{db_name}"))
+    )
+    try:
+        coco_env = common.create_test_env(__file__, suffix=request.node.name)
+        coco_env.context_provider.provide(_PG_DB_KEY, pool)
+        table_name = "vector_rows"
+        with_vector = False
+
+        async def declare_fn() -> None:
+            if not with_vector:
+                plain = await postgres.mount_table_target(
+                    _PG_DB_KEY,
+                    table_name,
+                    await postgres.TableSchema.from_class(TextRow, primary_key=["id"]),
+                )
+                plain.declare_row(row=TextRow(id="a", content="A"))
+                plain.declare_row(row=TextRow(id="b", content="B"))
+                return
+            table = await postgres.mount_table_target(
+                _PG_DB_KEY,
+                table_name,
+                await postgres.TableSchema.from_class(_Vector3Row, primary_key=["id"]),
+            )
+            table.declare_row(
+                row=_Vector3Row(
+                    id="a",
+                    content="A",
+                    embedding=np.array([1, 2, 3], dtype=np.float32),
+                )
+            )
+
+        app = coco.App(
+            coco.AppConfig(name="test_add_vector_column", environment=coco_env),
+            declare_fn,
+        )
+
+        await app.update()
+        assert await _row_count(pool, table_name) == 2
+        async with pool.acquire() as conn:
+            assert (
+                await conn.fetchval(
+                    "SELECT count(*) FROM pg_extension WHERE extname = 'vector'"
+                )
+                == 0
+            )
+
+        with_vector = True
+        await app.update()
+
+        async with pool.acquire() as conn:
+            col_type = await conn.fetchval(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+                "WHERE attrelid = $1::regclass AND attname = 'embedding'",
+                table_name,
+            )
+            assert col_type == "vector(3)"
+            rows = await conn.fetch(
+                f'SELECT "id", "content", "embedding"::text AS "embedding" '
+                f'FROM "{table_name}" ORDER BY "id"'
+            )
+            assert [tuple(r) for r in rows] == [("a", "A", "[1,2,3]")]
+    finally:
+        await pool.close()
+        admin = await asyncpg.connect(pg_dsn)
+        try:
+            await admin.execute(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
+        finally:
+            await admin.close()
 
 
 @pytest.mark.asyncio
