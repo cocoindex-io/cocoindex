@@ -235,7 +235,7 @@ impl TargetActionSink<PyEngineProfile> for PyTargetActionSinkInner {
         let SinkConvention::Factory(child_handler) = &self.convention else {
             internal_bail!("target action sink has no child handler factory");
         };
-        Python::attach(|py| {
+        py_attach(|py| {
             let context_provider = host_ctx.as_ref().bind(py);
             let wrap = &python_objects().typed_target_handler_wrapper_fn;
             actions
@@ -259,7 +259,7 @@ impl TargetActionSink<PyEngineProfile> for PyTargetActionSinkInner {
         actions: &[TargetActionWithChildSlot<PyEngineProfile>],
     ) -> Result<()> {
         let actions_len = actions.len();
-        let (call, legacy_child_slots) = Python::attach(|py| -> Result<_> {
+        let (call, legacy_child_slots) = py_attach(|py| -> Result<_> {
             let context_provider = host_ctx.as_ref().clone_ref(py);
             // Split the child slots off while building the action list, so a
             // leaf-only batch costs nothing beyond the list itself. The engine
@@ -304,7 +304,7 @@ impl TargetActionSink<PyEngineProfile> for PyTargetActionSinkInner {
         })?;
         let ret = call.await?;
         if let Some(child_slots) = legacy_child_slots {
-            Python::attach(|py| {
+            py_attach(|py| {
                 self.fulfill_from_legacy_child_defs(py, ret.bind(py), actions_len, child_slots)
             })?;
         }
@@ -463,7 +463,7 @@ impl TargetHandler<PyEngineProfile> for PyTargetHandler {
         prev_possible_records: &[PyStoredValue],
         prev_may_be_missing: bool,
     ) -> Result<Option<TargetReconcileOutput<PyEngineProfile>>> {
-        Python::attach(|py| -> PyResult<_> {
+        py_attach(|py| -> PyResult<_> {
             let prev_possible_records = PyList::new(
                 py,
                 prev_possible_records
@@ -533,7 +533,7 @@ impl TargetHandler<PyEngineProfile> for PyTargetHandler {
         if !self.tracks_value_fingerprint {
             return Ok(None);
         }
-        Python::attach(|py| -> PyResult<_> {
+        py_attach(|py| -> PyResult<_> {
             // A value held encoded is fingerprinted as its decoding: an exact
             // copy, so it has the declared object's fingerprint.
             let value = desired_target_state.to_object(py)?;
@@ -548,7 +548,7 @@ impl TargetHandler<PyEngineProfile> for PyTargetHandler {
     }
 
     fn attachments(&self) -> Result<Vec<(Arc<str>, PyTargetHandler)>> {
-        Python::attach(|py| -> PyResult<_> {
+        py_attach(|py| -> PyResult<_> {
             let obj = self.handler.bind(py);
             if !obj.hasattr("attachments")? {
                 return Ok(vec![]);
