@@ -606,8 +606,9 @@ def test_fts_index_is_rebuilt_when_missing_on_full_reprocess(
 
 
 _READER_SCRIPT = """
-import json, sqlite3, sys
-conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+import json, pathlib, sqlite3, sys
+# `as_uri()` gives the form SQLite documents for every platform (file:///C:/...).
+conn = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
 rows = conn.execute(
     '''
     SELECT e.key, e.session, snippet(events_fts, 0, '[', ']', '...', 5), bm25(events_fts)
