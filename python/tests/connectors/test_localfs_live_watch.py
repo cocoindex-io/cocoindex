@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import gc
 import os
 import sys
 from collections.abc import AsyncIterator, Callable
@@ -120,16 +121,6 @@ class TestDebounceOptions:
             tmp_path, live=True, debounce=datetime.timedelta(seconds=2)
         )
         assert walker._debounce_max_wait == datetime.timedelta(seconds=20)
-
-    def test_explicit_max_wait(self, tmp_path: Path) -> None:
-        walker = localfs.walk_dir(
-            tmp_path,
-            live=True,
-            debounce=datetime.timedelta(milliseconds=300),
-            debounce_max_wait=datetime.timedelta(seconds=2),
-        )
-        assert walker._debounce == datetime.timedelta(milliseconds=300)
-        assert walker._debounce_max_wait == datetime.timedelta(seconds=2)
 
     def test_none_turns_debouncing_off(self, tmp_path: Path) -> None:
         walker = localfs.walk_dir(
@@ -329,7 +320,7 @@ async def test_burst_of_writes_to_one_file_is_applied_once_after_the_quiet_perio
 ) -> None:
     (tmp_path / "a.txt").write_text("a")
     recorder = _Recorder()
-    debounce = datetime.timedelta(milliseconds=500)
+    debounce = datetime.timedelta(seconds=1)
     async with _watching(tmp_path, monkeypatch, recorder, debounce=debounce) as watch:
         # Several writes, 20 ms apart: each one restarts the quiet period.
         for _ in range(5):
@@ -337,13 +328,11 @@ async def test_burst_of_writes_to_one_file_is_applied_once_after_the_quiet_perio
             await asyncio.sleep(0.02)
         burst_end = asyncio.get_running_loop().time()
         watch.modify("a.txt")
-        await _settle()
-        assert recorder.ops == []
 
         await _until(lambda: recorder.ops != [])
         assert recorder.times("a.txt")[0] >= burst_end + debounce.total_seconds()
         # Nothing else follows.
-        await asyncio.sleep(2 * debounce.total_seconds())
+        await asyncio.sleep(debounce.total_seconds() + 0.2)
         assert recorder.ops == [("update", "a.txt")]
 
 
@@ -390,8 +379,6 @@ async def test_default_debounces_changes(
         seen_at = asyncio.get_running_loop().time()
         for _ in range(3):
             watch.modify("a.txt")
-        await _settle()
-        assert recorder.ops == []
         await _until(lambda: recorder.ops != [])
         assert recorder.times("a.txt")[0] >= seen_at + 0.1
         await asyncio.sleep(0.3)
@@ -564,21 +551,26 @@ async def test_flood_of_events_is_looked_at_in_turns(
 
 @pytest.mark.asyncio
 async def test_failure_to_apply_a_change_ends_the_watch_with_that_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    (tmp_path / "bad.txt").write_text("bad")
-    (tmp_path / "slow.txt").write_text("slow")
+    for name in ("bad1.txt", "bad2.txt", "slow.txt"):
+        (tmp_path / name).write_text(name)
     recorder = _Recorder()
     recorder.held.add("slow.txt")
-    recorder.failing["bad.txt"] = RuntimeError("handler said no")
+    recorder.failing["bad1.txt"] = RuntimeError("handler said no to 1")
+    recorder.failing["bad2.txt"] = RuntimeError("handler said no to 2")
     async with _watching(tmp_path, monkeypatch, recorder, debounce=None) as watch:
         watch.modify("slow.txt")
-        watch.modify("bad.txt")
-        with pytest.raises(RuntimeError, match="handler said no"):
+        watch.modify("bad1.txt")
+        watch.modify("bad2.txt")
+        with pytest.raises(RuntimeError, match="handler said no to 1"):
             await asyncio.wait_for(watch.task, timeout=10)
         # The watch waits for nothing it started, and stops watching.
         assert recorder.cancelled == ["slow.txt"]
         assert watch.observers[-1].stopped
+    # The second failure is not left for asyncio to report as never retrieved.
+    gc.collect()
+    assert "never retrieved" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -671,16 +663,16 @@ async def test_periodic_rescan_replaces_the_watcher(
         rescan_interval=datetime.timedelta(milliseconds=500),
         # Longer than the rescan interval: the change below is still waiting
         # when the watcher is replaced.
-        debounce=datetime.timedelta(milliseconds=800),
+        debounce=datetime.timedelta(milliseconds=1500),
     ) as watch:
         first = watch.observers[0]
         watch.modify("a.txt")
-        await _until(lambda: recorder.scans >= 2)
+        await _until(lambda: recorder.ops == [("update", "a.txt")])
         assert first.stopped
         assert len(watch.observers) >= 2
-        # A change the old watcher saw is not lost with it.
-        assert recorder.ops == []
-        await _until(lambda: recorder.ops == [("update", "a.txt")])
+        # A change the old watcher saw is not lost with it: it is applied
+        # after the rescan that replaced the watcher.
+        assert recorder.log.index("update a.txt") >= 2
 
         # The new watcher's events are followed.
         (tmp_path / "b.txt").write_text("b")

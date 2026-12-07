@@ -325,23 +325,20 @@ class _LiveDirItems:
     async def watch(self, subscriber: LiveMapSubscriber[str, File]) -> None:
         """Deliver an initial scan then live filesystem changes to the subscriber."""
         # Deferred: it imports `watchdog`, which only a live walk needs.
-        from ._live_watch import watch_dir
+        from ._live_watch import DirWatch
 
         walker = self._walker
-        rescan_interval = walker._rescan_interval
         with self._watch_guard:
-            await watch_dir(
+            await DirWatch(
                 subscriber,
                 root=walker._root_path,
                 root_resolved=self._resolved_root,
                 recursive=walker._recursive,
                 is_file_included=self._is_file_included,
-                rescan_seconds=(
-                    None if rescan_interval is None else rescan_interval.total_seconds()
-                ),
-                debounce_seconds=walker._debounce.total_seconds(),
-                debounce_max_wait_seconds=walker._debounce_max_wait.total_seconds(),
-            )
+                rescan_interval=walker._rescan_interval,
+                debounce=walker._debounce,
+                debounce_max_wait=walker._debounce_max_wait,
+            ).run()
 
 
 def walk_dir(

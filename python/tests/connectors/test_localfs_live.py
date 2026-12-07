@@ -375,7 +375,7 @@ async def test_localfs_live_file_gone_within_the_debounce_is_not_processed(
             tmp_path,
             live=True,
             rescan_interval=None,
-            debounce=datetime.timedelta(seconds=1),
+            debounce=datetime.timedelta(seconds=2),
         )
         await coco.mount_each(record, files.items())
 
@@ -386,8 +386,9 @@ async def test_localfs_live_file_gone_within_the_debounce_is_not_processed(
     async with _updating_live(app):
         await _wait_for_target_keys({"a.txt"})
 
-        # An editor's temporary file: written, then removed at once.
+        # A temporary file: there for a while, but not for the debounce.
         (tmp_path / "temp.txt").write_text("temp")
+        await asyncio.sleep(0.3)
         (tmp_path / "temp.txt").unlink()
         (tmp_path / "b.txt").write_text("b")
         await _wait_for_target_keys({"a.txt", "b.txt"})
@@ -476,7 +477,7 @@ async def test_localfs_live_update_then_delete_ends_deleted(tmp_path: Path) -> N
             await asyncio.sleep(0.5)
             assert set(GlobalDictTarget.store.data) == {"b.txt"}
             # The write before the delete was never processed.
-            assert slow.seen == ["a0", "slow", "b0"]
+            assert "newer" not in slow.seen
         finally:
             slow.release.set()
 

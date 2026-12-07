@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import dataclasses
+import datetime
 import functools
 import heapq
 import itertools
@@ -52,8 +53,8 @@ _EVENTS_PER_TURN = 1000
 @dataclasses.dataclass(slots=True)
 class _Pending:
     due: float
-    # The latest `due` can become, however often the key is touched.
-    latest: float
+    # `due` never moves past this, however often the key is touched.
+    deadline: float
 
 
 class _Debouncer(Generic[_K]):
@@ -62,7 +63,7 @@ class _Debouncer(Generic[_K]):
     A key is due once it has gone ``quiet`` seconds without a change, and no
     later than ``max_wait`` seconds after its first change since it was last
     due, so a key that never goes quiet is still due at that interval.
-    ``max_wait`` is at least ``quiet``.
+    ``max_wait`` is at least ``quiet``. Times are event-loop times, in seconds.
     """
 
     __slots__ = ("_quiet", "_max_wait", "_pending", "_heap", "_order")
@@ -81,10 +82,10 @@ class _Debouncer(Generic[_K]):
         """Record a change to ``key`` at ``now``."""
         pending = self._pending.get(key)
         if pending is None:
-            pending = _Pending(due=now + self._quiet, latest=now + self._max_wait)
+            pending = _Pending(due=now + self._quiet, deadline=now + self._max_wait)
             self._pending[key] = pending
         else:
-            due = min(now + self._quiet, pending.latest)
+            due = min(now + self._quiet, pending.deadline)
             if due <= pending.due:
                 return
             pending.due = due
@@ -130,6 +131,13 @@ def _stop_observer(observer: BaseObserver, *, join_timeout: float = 5.0) -> None
         pass
 
 
+@dataclasses.dataclass(slots=True)
+class _Applying:
+    task: asyncio.Task[None]
+    # The path came due again while the task ran.
+    due_again: bool = False
+
+
 class _EventForwarder(FileSystemEventHandler):
     """Hands each event from watchdog's thread to a callback on the event loop."""
 
@@ -145,8 +153,12 @@ class _EventForwarder(FileSystemEventHandler):
         self._loop.call_soon_threadsafe(self._on_event, event)
 
 
-class _DirWatch:
+class DirWatch:
     """One ``watch()`` of a directory: an initial scan, then its changes.
+
+    ``root_resolved`` is the directory to watch, ``root`` the path the files
+    handed to the subscriber are under. ``run`` goes on until it is cancelled,
+    or until applying a change fails.
 
     A change to a file makes the file's path due after the debounce (see
     ``_Debouncer``). A due path is applied by a task of its own, which looks at
@@ -167,16 +179,21 @@ class _DirWatch:
         root_resolved: Path,
         recursive: bool,
         is_file_included: Callable[[Path], bool],
-        rescan_seconds: float | None,
-        debounce_seconds: float,
-        debounce_max_wait_seconds: float,
+        rescan_interval: datetime.timedelta | None,
+        debounce: datetime.timedelta,
+        debounce_max_wait: datetime.timedelta,
     ) -> None:
         self._subscriber = subscriber
         self._root = root
         self._root_resolved = root_resolved
         self._recursive = recursive
         self._is_file_included = is_file_included
-        self._rescan_seconds = rescan_seconds
+        # The event loop's clock counts seconds.
+        self._rescan_seconds = (
+            None if rescan_interval is None else rescan_interval.total_seconds()
+        )
+        quiet = debounce.total_seconds()
+        max_wait = debounce_max_wait.total_seconds()
         self._loop = asyncio.get_running_loop()
         # Events not looked at yet, each with the time it arrived.
         self._events: collections.deque[tuple[float, FileSystemEvent]] = (
@@ -187,18 +204,12 @@ class _DirWatch:
         self._wake = asyncio.Event()
         # Changed files, by path relative to the root, and requests for a
         # full rescan (a single key).
-        self._changes: _Debouncer[Path] = _Debouncer(
-            debounce_seconds, debounce_max_wait_seconds
-        )
-        self._rescans: _Debouncer[None] = _Debouncer(
-            debounce_seconds, debounce_max_wait_seconds
-        )
+        self._changes: _Debouncer[Path] = _Debouncer(quiet, max_wait)
+        self._rescans: _Debouncer[None] = _Debouncer(quiet, max_wait)
         # Due paths that wait for one of the `_MAX_APPLYING` places, in the
         # order they came due. None of them is in `_applying`.
         self._waiting: dict[Path, None] = {}
-        self._applying: dict[Path, asyncio.Task[None]] = {}
-        # Paths in `_applying` that came due again meanwhile.
-        self._due_again: set[Path] = set()
+        self._applying: dict[Path, _Applying] = {}
         # What the first task to fail raised.
         self._failure: BaseException | None = None
 
@@ -233,22 +244,27 @@ class _DirWatch:
 
                 for _ in range(min(len(self._events), _EVENTS_PER_TURN)):
                     self._note_event(*self._events.popleft())
-                if self._events:
-                    self._wake.set()
 
                 if self._rescans.pop_due(now):
                     await self._rescan()
                     continue
 
                 for relative in self._changes.pop_due(now):
-                    if relative in self._applying:
-                        self._due_again.add(relative)
+                    applying = self._applying.get(relative)
+                    if applying is not None:
+                        applying.due_again = True
                     else:
                         self._waiting[relative] = None
                 while self._waiting and len(self._applying) < _MAX_APPLYING:
                     relative = next(iter(self._waiting))
                     del self._waiting[relative]
                     self._start_applying(relative)
+
+                if self._events:
+                    # More than a turn's worth of events: the rest follows
+                    # once the other tasks had their turn.
+                    await asyncio.sleep(0)
+                    continue
 
                 wake_times = [
                     t
@@ -262,7 +278,11 @@ class _DirWatch:
                 await self._sleep(min(wake_times, default=None))
         finally:
             try:
-                tasks = list(self._applying.values())
+                # What a task raises from here on is not raised again: the
+                # engine has reported it to the exception handlers already,
+                # and `run` is on its way out with the first failure, or
+                # cancelled.
+                tasks = [applying.task for applying in self._applying.values()]
                 for task in tasks:
                     task.cancel()
                 if tasks:
@@ -338,7 +358,7 @@ class _DirWatch:
 
     def _start_applying(self, relative: Path) -> None:
         task = self._loop.create_task(self._apply(relative))
-        self._applying[relative] = task
+        self._applying[relative] = _Applying(task)
         task.add_done_callback(functools.partial(self._applied, relative))
 
     async def _apply(self, relative: Path) -> None:
@@ -362,16 +382,13 @@ class _DirWatch:
         await handle.ready()
 
     def _applied(self, relative: Path, task: asyncio.Task[None]) -> None:
-        del self._applying[relative]
-        if relative in self._due_again:
-            self._due_again.remove(relative)
+        if self._applying.pop(relative).due_again:
             self._waiting[relative] = None
+        # A task this watch did not cancel ends cancelled when the live
+        # component itself is: `run` then ends the same way.
+        failure = asyncio.CancelledError() if task.cancelled() else task.exception()
         if self._failure is None:
-            # A task this watch did not cancel ends cancelled when the live
-            # component itself is: `run` then ends the same way.
-            self._failure = (
-                asyncio.CancelledError() if task.cancelled() else task.exception()
-            )
+            self._failure = failure
         self._wake.set()
 
     def _raise_failure(self) -> None:
@@ -396,43 +413,9 @@ class _DirWatch:
 
     async def _sleep(self, until: float | None) -> None:
         """Wait for ``_wake``, at most until the loop time ``until``."""
-        if self._wake.is_set():
-            # Nothing to wait for, but waiting on a set event would not let
-            # other tasks run.
-            await asyncio.sleep(0)
-            return
         delay = None if until is None else max(0.0, until - self._loop.time())
         try:
             async with asyncio.timeout(delay):
                 await self._wake.wait()
         except TimeoutError:
             pass
-
-
-async def watch_dir(
-    subscriber: LiveMapSubscriber[str, File],
-    *,
-    root: FilePath,
-    root_resolved: Path,
-    recursive: bool,
-    is_file_included: Callable[[Path], bool],
-    rescan_seconds: float | None,
-    debounce_seconds: float,
-    debounce_max_wait_seconds: float,
-) -> None:
-    """Deliver an initial scan of ``root``, then its changes, to ``subscriber``.
-
-    ``root_resolved`` is the directory to watch, ``root`` the path the files
-    handed to the subscriber are under. Runs until cancelled, or until applying
-    a change fails.
-    """
-    await _DirWatch(
-        subscriber,
-        root=root,
-        root_resolved=root_resolved,
-        recursive=recursive,
-        is_file_included=is_file_included,
-        rescan_seconds=rescan_seconds,
-        debounce_seconds=debounce_seconds,
-        debounce_max_wait_seconds=debounce_max_wait_seconds,
-    ).run()
