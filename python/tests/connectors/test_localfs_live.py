@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import os
 import sys
+import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -267,6 +270,215 @@ async def test_localfs_live_permission_change_reprocesses(tmp_path: Path) -> Non
             await update_task
         except asyncio.CancelledError:
             pass
+
+
+@contextlib.asynccontextmanager
+async def _updating_live(app: coco.App[[], None]) -> AsyncIterator[None]:
+    """Run a live update of ``app`` until the block ends."""
+    update_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        yield
+    finally:
+        update_task.cancel()
+        try:
+            await update_task
+        except asyncio.CancelledError:
+            pass
+
+
+async def _wait_for_event(event: threading.Event, *, timeout: float = 20.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not event.is_set():
+        assert asyncio.get_running_loop().time() < deadline, "event not set"
+        await asyncio.sleep(0.05)
+
+
+class _SlowFile:
+    """Holds the component of the file whose content is ``"slow"`` until released.
+
+    The component runs on the environment's loop, not the test's, so the two
+    sides meet through thread events.
+    """
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        # The content each run read, in order.
+        self.seen: list[str] = []
+
+    async def process(self, file: localfs.File) -> None:
+        content = await file.read_text()
+        self.seen.append(content)
+        if content == "slow":
+            self.entered.set()
+            while not self.release.is_set():
+                await asyncio.sleep(0.02)
+        coco.declare_target_state(
+            GlobalDictTarget.target_state(file.file_path.path.name, content)
+        )
+
+
+@pytest.mark.asyncio
+async def test_localfs_live_burst_of_writes_is_processed_once(tmp_path: Path) -> None:
+    """Writes to one file within the debounce lead to one run, on the last content."""
+    GlobalDictTarget.store.clear()
+    path = tmp_path / "a.txt"
+    path.write_text("v0")
+    seen: list[str] = []
+
+    @coco.fn
+    async def record(file: localfs.File) -> None:
+        seen.append(await file.read_text())
+        await process_file(file)
+
+    @coco.fn
+    async def app_main() -> None:
+        files = localfs.walk_dir(
+            tmp_path,
+            live=True,
+            rescan_interval=None,
+            debounce=datetime.timedelta(seconds=1),
+        )
+        await coco.mount_each(record, files.items())
+
+    app = coco.App(
+        coco.AppConfig(name="test_localfs_live_burst", environment=coco_env),
+        app_main,
+    )
+    async with _updating_live(app):
+        await _wait_for_value("a.txt", "v0")
+
+        for i in range(1, 21):
+            path.write_text(f"v{i}")
+        await _wait_for_value("a.txt", "v20")
+        # A second run would have come by now.
+        await asyncio.sleep(1.5)
+        assert [content for content in seen if content != "v0"] == ["v20"]
+
+
+@pytest.mark.asyncio
+async def test_localfs_live_file_gone_within_the_debounce_is_not_processed(
+    tmp_path: Path,
+) -> None:
+    GlobalDictTarget.store.clear()
+    (tmp_path / "a.txt").write_text("a")
+    seen: list[str] = []
+
+    @coco.fn
+    async def record(file: localfs.File) -> None:
+        seen.append(file.file_path.path.name)
+        await process_file(file)
+
+    @coco.fn
+    async def app_main() -> None:
+        files = localfs.walk_dir(
+            tmp_path,
+            live=True,
+            rescan_interval=None,
+            debounce=datetime.timedelta(seconds=1),
+        )
+        await coco.mount_each(record, files.items())
+
+    app = coco.App(
+        coco.AppConfig(name="test_localfs_live_gone", environment=coco_env),
+        app_main,
+    )
+    async with _updating_live(app):
+        await _wait_for_target_keys({"a.txt"})
+
+        # An editor's temporary file: written, then removed at once.
+        (tmp_path / "temp.txt").write_text("temp")
+        (tmp_path / "temp.txt").unlink()
+        (tmp_path / "b.txt").write_text("b")
+        await _wait_for_target_keys({"a.txt", "b.txt"})
+        assert sorted(seen) == ["a.txt", "b.txt"]
+
+
+@pytest.mark.asyncio
+async def test_localfs_live_slow_component_does_not_delay_other_files(
+    tmp_path: Path,
+) -> None:
+    GlobalDictTarget.store.clear()
+    (tmp_path / "a.txt").write_text("a0")
+    (tmp_path / "b.txt").write_text("b0")
+    slow = _SlowFile()
+
+    @coco.fn
+    async def process(file: localfs.File) -> None:
+        await slow.process(file)
+
+    @coco.fn
+    async def app_main() -> None:
+        files = localfs.walk_dir(tmp_path, live=True, rescan_interval=None)
+        await coco.mount_each(process, files.items())
+
+    app = coco.App(
+        coco.AppConfig(name="test_localfs_live_slow", environment=coco_env),
+        app_main,
+    )
+    async with _updating_live(app):
+        try:
+            await _wait_for_target_keys({"a.txt", "b.txt"})
+
+            (tmp_path / "a.txt").write_text("slow")
+            await _wait_for_event(slow.entered)
+
+            # `b.txt` is processed while the component of `a.txt` still runs.
+            (tmp_path / "b.txt").write_text("b1")
+            await _wait_for_value("b.txt", "b1")
+            assert GlobalDictTarget.store.data["a.txt"].data == "a0"
+
+            slow.release.set()
+            await _wait_for_value("a.txt", "slow")
+        finally:
+            slow.release.set()
+
+
+@pytest.mark.asyncio
+async def test_localfs_live_update_then_delete_ends_deleted(tmp_path: Path) -> None:
+    """A file written and then deleted while its component runs ends up deleted."""
+    GlobalDictTarget.store.clear()
+    path = tmp_path / "a.txt"
+    path.write_text("a0")
+    slow = _SlowFile()
+
+    @coco.fn
+    async def process(file: localfs.File) -> None:
+        await slow.process(file)
+
+    @coco.fn
+    async def app_main() -> None:
+        files = localfs.walk_dir(tmp_path, live=True, rescan_interval=None)
+        await coco.mount_each(process, files.items())
+
+    app = coco.App(
+        coco.AppConfig(name="test_localfs_live_update_delete", environment=coco_env),
+        app_main,
+    )
+    async with _updating_live(app):
+        try:
+            await _wait_for_target_keys({"a.txt"})
+
+            path.write_text("slow")
+            await _wait_for_event(slow.entered)
+
+            # While that run is held: another write, then the delete.
+            path.write_text("newer")
+            await asyncio.sleep(0.3)
+            path.unlink()
+            await asyncio.sleep(0.5)
+            slow.release.set()
+
+            await _wait_for_target_keys(set())
+            # The delete is the last word: nothing brings the file back.
+            (tmp_path / "b.txt").write_text("b0")
+            await _wait_for_target_keys({"b.txt"})
+            await asyncio.sleep(0.5)
+            assert set(GlobalDictTarget.store.data) == {"b.txt"}
+            # The write before the delete was never processed.
+            assert slow.seen == ["a0", "slow", "b0"]
+        finally:
+            slow.release.set()
 
 
 @pytest.mark.asyncio
