@@ -2,9 +2,13 @@
 title: "*SQLite* connector"
 toc_max_heading_level: 4
 description: >
+  Write rows to SQLite databases, with secondary indexes, FTS5 full-text
+  indexes and optional sqlite-vec vector support via float[N] columns — covers
+  regular tables and vec0 virtual tables for optimized vector similarity search.
+rust_description: >
   Write rows to SQLite databases with optional sqlite-vec vector support via
   float[N] columns — covers regular tables and vec0 virtual tables for
-  optimized vector similarity search, with auto-loading of the vec extension.
+  optimized vector similarity search.
 ---
 import LangTabs from '../../../components/LangTabs.astro';
 
@@ -422,6 +426,181 @@ table.declare_row(ctx, &row)?;
 <Lang only="rust">
 
 A batch of row changes is written in one transaction, in a few statements: a regular table takes multi-row `VALUES` upserts and `IN` deletes with bound parameters, as many rows per statement as SQLite's bind limit allows. A `vec0` table takes one row per statement.
+
+</Lang>
+
+<RustNote>
+The Rust connector has no index, full-text index or SQL command attachments. Create them with your own SQL on `db.pool()`.
+</RustNote>
+
+<Lang only="python">
+
+#### Indexes (attachment)
+
+Declare a secondary (B-tree) index on one or more columns of the table. Like rows, an index is a target state: CocoIndex creates it when you declare it, rebuilds it when its definition changes, and drops it when you no longer declare it. Indexes, [full-text indexes](#full-text-indexes-attachment) and [SQL commands](#sql-command-attachments) are [attachments](../advanced_topics/custom_target_connector#implementing-attachment-providers) of a `TableTarget`.
+
+```python
+def TableTarget.declare_index(
+    self,
+    *,
+    name: str | None = None,
+    columns: Sequence[str],
+    unique: bool = False,
+) -> None
+```
+
+**Parameters:**
+
+- `name` — Logical index name (defaults to the column names joined by `_`).
+- `columns` — Columns to index, in index order.
+- `unique` — Whether to create a `UNIQUE` index.
+
+The actual SQLite index is named `{table_name}__index__{name}`: SQLite keeps the names of indexes and tables in one namespace for the whole database.
+
+**Example:**
+
+```python
+# Creates "events__index__session_id"
+table.declare_index(columns=["session_id"])
+
+# A multi-column unique index named "events__index__position"
+table.declare_index(name="position", columns=["session_id", "seq"], unique=True)
+```
+
+:::caution[Unique indexes]
+SQLite checks a unique index as each row is written, and an update that writes a row the index rejects fails. CocoIndex writes the rows of a processing component before it changes the indexes declared in it, and writes rows in no fixed order. Declare a unique index only on columns whose values no two rows share at any point of an update. To remove or relax a unique index that new rows would break, run the update once with the index change alone.
+:::
+
+For an index that `declare_index` does not cover (a partial index, an index on an expression), use a [SQL command attachment](#sql-command-attachments).
+
+#### Full-text indexes (attachment)
+
+Declare an [FTS5](https://www.sqlite.org/fts5.html) full-text index over one or more text columns of the table. The index is an ordinary FTS5 table named `name`: any SQLite client can query it with `MATCH`, `bm25()`, `snippet()` and `highlight()`.
+
+```python
+def TableTarget.declare_fts_index(
+    self,
+    *,
+    name: str,
+    columns: Sequence[str],
+    tokenize: str = "unicode61",
+    prefix: Sequence[int] = (),
+) -> None
+```
+
+**Parameters:**
+
+- `name` — Name of the FTS5 table. It must be unique among the tables, views and indexes of the database: declare each name on one table only.
+- `columns` — Columns to index. They are the columns of the FTS5 table, in this order.
+- `tokenize` — The tokenizer and its options, as in FTS5's [`tokenize` option](https://www.sqlite.org/fts5.html#tokenizers). For example `"porter unicode61"` (stemming), `"unicode61 remove_diacritics 2 tokenchars '-_'"` (keeps `read_file` and `co-pilot` as one token each) or `"trigram"` (substring matches).
+- `prefix` — Prefix lengths to index, as in FTS5's [`prefix` option](https://www.sqlite.org/fts5.html#prefix_indexes). `prefix=[2, 3]` makes queries such as `ab*` and `abc*` faster.
+
+**Example:**
+
+```python
+table = await sqlite.mount_table_target(
+    SQLITE_DB,
+    "events",
+    await sqlite.TableSchema.from_class(Event, primary_key=["event_id"]),
+)
+table.declare_fts_index(
+    name="events_fts",
+    columns=["text"],
+    tokenize="porter unicode61",
+)
+```
+
+**How the index stays in sync.** The index is an [external-content](https://www.sqlite.org/fts5.html#external_content_tables) FTS5 table: it stores the search terms and reads the text from the table, so the text is stored once. Three triggers on the table (`{name}__sync_insert`, `{name}__sync_delete`, `{name}__sync_update`) apply each row change to the index in the transaction that makes the change. A reader never sees a row without its index entry.
+
+| When | What CocoIndex does |
+|------|---------------------|
+| You declare the index | Creates it and indexes the rows the table holds |
+| A row is inserted, updated or deleted | The triggers update the index in the same transaction |
+| `columns`, `tokenize` or `prefix` changes | Drops the index and builds it again from the rows in the table |
+| You no longer declare the index | Drops the index and its triggers |
+| The table is dropped | Drops the index with it |
+
+Building the index over existing rows is one pass inside SQLite, in one transaction: about ten seconds on a laptop for 300,000 rows of 1 KB each with the default tokenizer. A `trigram` index is several times larger and slower to build.
+
+**Querying.** The `rowid` of an index entry is the `rowid` of the row it indexes. Join the two on it, and filter by the table's other columns in the same query:
+
+```python
+import sqlite3
+
+conn = sqlite3.connect("file:mydb.sqlite?mode=ro", uri=True)  # read-only
+rows = conn.execute(
+    """
+    SELECT e.event_id, e.session_id, snippet(events_fts, 0, '[', ']', '…', 12)
+    FROM events_fts
+    JOIN events AS e ON e.rowid = events_fts.rowid
+    WHERE events_fts MATCH ? AND e.session_id = ?
+    ORDER BY bm25(events_fts)
+    LIMIT 20
+    """,
+    ("parser error", session_id),
+).fetchall()
+```
+
+This works for any primary key. A table whose primary key is one `INTEGER` column has that column as its `rowid`. Every other table (a text key, a key of several columns) has a `rowid` that SQLite assigns to each row and keeps for as long as the row exists.
+
+:::caution[`VACUUM` and tables without an integer primary key]
+SQLite's documentation allows `VACUUM` to renumber the rowids of a table whose primary key is not a single `INTEGER` column. If you run `VACUUM` on the database, rebuild the indexes of such tables after it:
+
+```sql
+INSERT INTO events_fts(events_fts) VALUES ('rebuild');
+```
+:::
+
+For other processes to read while the app writes, put the database in [WAL mode](https://www.sqlite.org/wal.html) once, for example `PRAGMA journal_mode=WAL` on the connection before the first update.
+
+A full-text index is not supported on a [`vec0` virtual table](#vec0-virtual-tables).
+
+#### SQL command attachments
+
+Declare arbitrary SQL that CocoIndex manages alongside the table: a view, a trigger, an index that `declare_index` does not cover. The setup SQL runs when the attachment is created or changed; the optional teardown SQL runs when the attachment is removed or before re-running setup on change.
+
+```python
+def TableTarget.declare_sql_command_attachment(
+    self,
+    *,
+    name: str,
+    setup_sql: str,
+    teardown_sql: str | None = None,
+) -> None
+```
+
+**Parameters:**
+
+- `name` — Stable identifier for the attachment.
+- `setup_sql` — SQL to execute on creation or change.
+- `teardown_sql` — SQL to execute on removal or before re-running setup (optional). If omitted, no cleanup is performed when the attachment is removed.
+
+Each of the two may hold several statements separated by `;`. The statements of one change run in one transaction: if one fails, none of them takes effect. `VACUUM` fails inside a transaction, and `PRAGMA journal_mode` has no effect there.
+
+**Example:**
+
+```python
+table.declare_sql_command_attachment(
+    name="errors_by_session",
+    setup_sql="""
+        CREATE INDEX IF NOT EXISTS events_errors ON events (session_id) WHERE is_error;
+        CREATE VIEW IF NOT EXISTS session_errors AS
+            SELECT session_id, count(*) AS errors FROM events WHERE is_error GROUP BY session_id;
+    """,
+    teardown_sql="""
+        DROP VIEW IF EXISTS session_errors;
+        DROP INDEX IF EXISTS events_errors;
+    """,
+)
+```
+
+Write the setup so that it is safe to run again (`IF NOT EXISTS`, `IF EXISTS`). When CocoIndex rebuilds the table, as for a primary key change, it runs the setup again without the teardown. In a full reprocess it runs the teardown, then the setup. Dropping the table does not run the teardown: SQLite drops the table's own indexes and triggers with it, and anything else the setup created stays.
+
+#### Attachments and schema changes
+
+- Removing a column also drops the declared indexes and full-text indexes that use it. Stop declaring them in the same update, or declare them on other columns.
+- Changing a column's type rebuilds the declared indexes and full-text indexes that use it.
+- With `managed_by="user"`, CocoIndex never drops the table. When you no longer declare the table, its attachments stay as they are, with the table.
 
 </Lang>
 

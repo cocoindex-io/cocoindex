@@ -5,6 +5,9 @@ This module provides a two-level target state system for SQLite:
 1. Table level: Creates/drops tables in the database
 2. Row level: Upserts/deletes rows within tables
 
+A table also takes attachments, each a target state of its own: secondary
+indexes, FTS5 full-text indexes and SQL commands.
+
 Vector support is provided via the sqlite-vec extension.
 """
 
@@ -426,6 +429,475 @@ class _RowAction(NamedTuple):
     value: _RowValue | None  # None means delete
 
 
+# =============================================================================
+# Attachments: secondary indexes, FTS5 indexes and SQL commands
+# =============================================================================
+
+
+def _quoted(name: str) -> str:
+    """Quote a name read back from the database, which need not be a plain identifier."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _stored_sql(conn: sqlite3.Connection, names: Collection[str]) -> dict[str, str]:
+    """The `CREATE` statements SQLite stores for the schema objects named `names`."""
+    placeholders = ", ".join("?" for _ in names)
+    return {
+        name: sql
+        for name, sql in conn.execute(
+            f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders})",
+            list(names),
+        )
+        if sql is not None
+    }
+
+
+_SpecT = TypeVar("_SpecT")
+_AttachmentFingerprint = bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _AttachmentAction(Generic[_SpecT]):
+    """Action on an attachment that is fully described by its name and spec."""
+
+    name: str
+    spec: _SpecT | None  # None means delete
+
+
+class _SpecAttachmentHandler(
+    coco.TargetHandler[_SpecT, _AttachmentFingerprint], Generic[_SpecT]
+):
+    """Base handler for an attachment that is built from its spec and dropped by name.
+
+    The tracking record is the fingerprint of the spec. Subclasses apply the
+    actions; an action with a spec must leave the attachment in place whether
+    or not it existed before, since it is also issued for an attachment that
+    may be missing.
+    """
+
+    _managed_conn: ManagedConnection
+    _table_name: str
+    _is_virtual_table: bool
+    _sink: coco.TargetActionSink[_AttachmentAction[_SpecT]]
+
+    # What the attachment is, for error messages: "index", "FTS index".
+    _kind: str
+
+    def __init__(
+        self, managed_conn: ManagedConnection, table_name: str, is_virtual_table: bool
+    ) -> None:
+        self._managed_conn = managed_conn
+        self._table_name = table_name
+        self._is_virtual_table = is_virtual_table
+        self._sink = coco.TargetActionSink[_AttachmentAction[_SpecT]].from_fn(
+            self._apply_actions
+        )
+
+    def _apply_actions(
+        self,
+        context_provider: ContextProvider,
+        actions: Sequence[_AttachmentAction[_SpecT]],
+    ) -> None:
+        raise NotImplementedError
+
+    def _check(self, name: str) -> None:
+        """Raise if the attachment cannot be declared under `name` on this table."""
+        if self._is_virtual_table:
+            raise ValueError(
+                f"SQLite table {self._table_name!r} is a virtual table, which "
+                f"does not support {self._kind}es."
+            )
+
+    def reconcile(
+        self,
+        key: coco.StableKey,
+        desired_state: _SpecT | coco.NonExistenceType,
+        prev_possible_records: Collection[_AttachmentFingerprint],
+        prev_may_be_missing: bool,
+        /,
+    ) -> (
+        coco.TargetReconcileOutput[_AttachmentAction[_SpecT], _AttachmentFingerprint]
+        | None
+    ):
+        assert isinstance(key, str)
+        if coco.is_non_existence(desired_state):
+            if not prev_possible_records and not prev_may_be_missing:
+                return None
+            return coco.TargetReconcileOutput(
+                action=_AttachmentAction(name=key, spec=None),
+                sink=self._sink,
+                tracking_record=coco.NON_EXISTENCE,
+            )
+
+        self._check(key)
+        target_fp = fingerprint_object(desired_state)
+        if not prev_may_be_missing and all(
+            prev == target_fp for prev in prev_possible_records
+        ):
+            return None
+        return coco.TargetReconcileOutput(
+            action=_AttachmentAction(name=key, spec=desired_state),
+            sink=self._sink,
+            tracking_record=target_fp,
+        )
+
+
+# --- Secondary index attachment ---
+
+
+class _IndexSpec(msgspec.Struct, frozen=True, array_like=True):
+    columns: tuple[str, ...]
+    unique: bool
+
+
+def _index_name(table_name: str, name: str) -> str:
+    """The SQLite name of the index declared as `name` on `table_name`.
+
+    SQLite keeps index names in one namespace with table names, across the
+    whole database, so the table name is part of it.
+    """
+    return f"{table_name}__index__{name}"
+
+
+class _IndexHandler(_SpecAttachmentHandler[_IndexSpec]):
+    """Handler for secondary index attachment states."""
+
+    _kind = "index"
+
+    def _apply_actions(
+        self,
+        context_provider: ContextProvider,
+        actions: Sequence[_AttachmentAction[_IndexSpec]],
+    ) -> None:
+        table_name = _qualified_table_name(self._table_name)
+        with self._managed_conn.transaction() as conn:
+            for action in actions:
+                index_name = _index_name(self._table_name, action.name)
+                if action.spec is None:
+                    conn.execute(f'DROP INDEX IF EXISTS "{index_name}"')
+                    continue
+                unique = "UNIQUE " if action.spec.unique else ""
+                col_list = ", ".join(f'"{c}"' for c in action.spec.columns)
+                sql = (
+                    f'CREATE {unique}INDEX "{index_name}" ON {table_name} ({col_list})'
+                )
+                if _stored_sql(conn, [index_name]).get(index_name) == sql:
+                    continue  # Already in place: the action was for one that may be missing.
+                conn.execute(f'DROP INDEX IF EXISTS "{index_name}"')
+                try:
+                    conn.execute(sql)
+                except sqlite3.Error as e:
+                    raise RuntimeError(
+                        f"Failed to create index {action.name!r} on SQLite table "
+                        f"{self._table_name!r}: {e}"
+                    ) from e
+
+
+# --- FTS5 index attachment ---
+
+
+class _FtsIndexSpec(msgspec.Struct, frozen=True, array_like=True):
+    columns: tuple[str, ...]
+    tokenize: str
+    prefix: tuple[int, ...]
+
+
+# Suffixes of the triggers on the indexed table that keep an FTS5 index in
+# sync with it, appended to the name of the FTS5 table.
+_FTS_INSERT_TRIGGER_SUFFIX = "__sync_insert"
+_FTS_DELETE_TRIGGER_SUFFIX = "__sync_delete"
+_FTS_UPDATE_TRIGGER_SUFFIX = "__sync_update"
+_FTS_TRIGGER_SUFFIXES = (
+    _FTS_INSERT_TRIGGER_SUFFIX,
+    _FTS_DELETE_TRIGGER_SUFFIX,
+    _FTS_UPDATE_TRIGGER_SUFFIX,
+)
+
+_FTS5_TABLE_SQL_RE = re.compile(
+    r"\s*CREATE\s+VIRTUAL\s+TABLE\s+.+?\s+USING\s+fts5\s*\(", re.IGNORECASE | re.DOTALL
+)
+
+# FTS5 collects the terms of a transaction in a hash table and writes a segment
+# each time it fills up, 1 MiB by default. Building an index over a whole table
+# is one transaction: with a larger hash table it writes fewer segments and
+# merges less. On 300,000 rows of 1 KB each the build took 10 s instead of 24 s.
+_FTS_BUILD_HASH_BYTES = 64 * 1024 * 1024
+_FTS_DEFAULT_HASH_BYTES = 1024 * 1024
+
+
+def _sql_string(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _fts_index_ddl(
+    table_name: str, fts_name: str, spec: _FtsIndexSpec
+) -> dict[str, str]:
+    """The statements that create an FTS5 index and its triggers, by object name.
+
+    The index is an external-content FTS5 table: it stores the terms only and
+    reads the text from `table_name`, whose rowid is its rowid. The triggers
+    apply each row change of `table_name` to the index in the same transaction,
+    whoever makes the change.
+    """
+    table = _qualified_table_name(table_name)
+    fts = f'"{fts_name}"'
+    cols = ", ".join(f'"{c}"' for c in spec.columns)
+    options = [f"content={_sql_string(table_name)}"]
+    options.append(f"tokenize={_sql_string(spec.tokenize)}")
+    if spec.prefix:
+        options.append(f"prefix={_sql_string(' '.join(map(str, spec.prefix)))}")
+
+    new_values = ", ".join(f'new."{c}"' for c in spec.columns)
+    old_values = ", ".join(f'old."{c}"' for c in spec.columns)
+    add_new = f"INSERT INTO {fts}(rowid, {cols}) VALUES (new.rowid, {new_values});"
+    # An external-content index removes a row's terms by being told the text
+    # that was indexed, which the row no longer holds after the change.
+    remove_old = (
+        f"INSERT INTO {fts}({fts}, rowid, {cols}) "
+        f"VALUES ('delete', old.rowid, {old_values});"
+    )
+    # An upsert that leaves the indexed columns as they were (it changed other
+    # columns, or nothing) costs the index nothing.
+    changed = " OR ".join(
+        ["old.rowid IS NOT new.rowid"]
+        + [f'old."{c}" IS NOT new."{c}"' for c in spec.columns]
+    )
+    return {
+        fts_name: (
+            f"CREATE VIRTUAL TABLE {fts} USING fts5({cols}, {', '.join(options)})"
+        ),
+        fts_name + _FTS_INSERT_TRIGGER_SUFFIX: (
+            f'CREATE TRIGGER "{fts_name}{_FTS_INSERT_TRIGGER_SUFFIX}" '
+            f"AFTER INSERT ON {table} BEGIN {add_new} END"
+        ),
+        fts_name + _FTS_DELETE_TRIGGER_SUFFIX: (
+            f'CREATE TRIGGER "{fts_name}{_FTS_DELETE_TRIGGER_SUFFIX}" '
+            f"AFTER DELETE ON {table} BEGIN {remove_old} END"
+        ),
+        fts_name + _FTS_UPDATE_TRIGGER_SUFFIX: (
+            f'CREATE TRIGGER "{fts_name}{_FTS_UPDATE_TRIGGER_SUFFIX}" '
+            f"AFTER UPDATE ON {table} WHEN {changed} "
+            f"BEGIN {remove_old} {add_new} END"
+        ),
+    }
+
+
+def _is_fts5_table(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        (name,),
+    ).fetchone()
+    return row is not None and _FTS5_TABLE_SQL_RE.match(row[0] or "") is not None
+
+
+def _drop_fts_index(conn: sqlite3.Connection, fts_name: str) -> None:
+    """Drop an FTS5 index and its triggers, whichever of them exist.
+
+    A table of that name that is not an FTS5 table is not the index: it is
+    left alone.
+    """
+    for suffix in _FTS_TRIGGER_SUFFIXES:
+        conn.execute(f"DROP TRIGGER IF EXISTS {_quoted(fts_name + suffix)}")
+    if _is_fts5_table(conn, fts_name):
+        conn.execute(f"DROP TABLE {_quoted(fts_name)}")
+
+
+def _fts_indexes_over(conn: sqlite3.Connection, table_name: str) -> list[str]:
+    """Names of the FTS5 indexes this connector keeps over `table_name`.
+
+    Found by their triggers on the table, which carry the name of the index.
+    """
+    trigger_names = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE",
+            (table_name,),
+        )
+    ]
+    return [
+        fts_name
+        for name in trigger_names
+        if name.endswith(_FTS_INSERT_TRIGGER_SUFFIX)
+        and _is_fts5_table(conn, fts_name := name[: -len(_FTS_INSERT_TRIGGER_SUFFIX)])
+    ]
+
+
+def _set_fts_hash_bytes(conn: sqlite3.Connection, fts_name: str, size: int) -> bool:
+    """Set the size of an FTS5 index's hash table; False if SQLite turns it down.
+
+    `hashsize` is not among the options the FTS5 documentation lists, so a
+    SQLite without it is not an error: the build runs with the size it has.
+    """
+    fts = f'"{fts_name}"'
+    try:
+        conn.execute(f"INSERT INTO {fts}({fts}, rank) VALUES ('hashsize', ?)", (size,))
+    except sqlite3.OperationalError:
+        return False
+    return True
+
+
+def _build_fts_index(conn: sqlite3.Connection, fts_name: str) -> None:
+    """Index the rows the table already holds, in one pass inside SQLite."""
+    fts = f'"{fts_name}"'
+    resized = _set_fts_hash_bytes(conn, fts_name, _FTS_BUILD_HASH_BYTES)
+    conn.execute(f"INSERT INTO {fts}({fts}) VALUES ('rebuild')")
+    if resized:
+        # The size is stored with the index: later writers, which add a few
+        # rows per transaction, get SQLite's default back.
+        _set_fts_hash_bytes(conn, fts_name, _FTS_DEFAULT_HASH_BYTES)
+
+
+class _FtsIndexHandler(_SpecAttachmentHandler[_FtsIndexSpec]):
+    """Handler for FTS5 index attachment states."""
+
+    _kind = "FTS index"
+
+    def _check(self, name: str) -> None:
+        super()._check(name)
+        if name.lower() == self._table_name.lower():
+            raise ValueError(
+                f"SQLite FTS index name {name!r} is the name of the table it "
+                "indexes. The index is a table of its own: give it another name."
+            )
+
+    def _apply_actions(
+        self,
+        context_provider: ContextProvider,
+        actions: Sequence[_AttachmentAction[_FtsIndexSpec]],
+    ) -> None:
+        with self._managed_conn.transaction() as conn:
+            for action in actions:
+                if action.spec is None:
+                    _drop_fts_index(conn, action.name)
+                    continue
+                ddl = _fts_index_ddl(self._table_name, action.name, action.spec)
+                if _stored_sql(conn, ddl.keys()) == ddl:
+                    # Already in place, and its triggers have kept it in sync:
+                    # the action was for an index that may be missing.
+                    continue
+                _drop_fts_index(conn, action.name)
+                try:
+                    for sql in ddl.values():
+                        conn.execute(sql)
+                    _build_fts_index(conn, action.name)
+                except sqlite3.Error as e:
+                    raise RuntimeError(
+                        f"Failed to create FTS index {action.name!r} on SQLite "
+                        f"table {self._table_name!r}: {e}"
+                    ) from e
+
+
+# --- SQL command attachment ---
+
+
+class _SqlCommandSpec(msgspec.Struct, frozen=True, array_like=True):
+    setup_sql: str
+    teardown_sql: str | None
+
+
+class _SqlCommandAction(NamedTuple):
+    name: str
+    spec: _SqlCommandSpec | None  # None means delete
+    prev_teardown_sql: str | None
+
+
+def _collect_teardown_sql(
+    prev_possible_records: Collection[_SqlCommandSpec],
+) -> str | None:
+    """Extract the first non-None teardown_sql from previous states."""
+    for prev in prev_possible_records:
+        if prev.teardown_sql is not None:
+            return prev.teardown_sql
+    return None
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split a SQL script into statements, which `sqlite3` executes one at a time.
+
+    `Connection.executescript` would take the script whole, but it commits the
+    open transaction first.
+    """
+    statements: list[str] = []
+    start = 0
+    search_from = 0
+    while (end := sql.find(";", search_from)) != -1:
+        search_from = end + 1
+        # A `;` inside a string, a comment or a trigger body does not end one.
+        if sqlite3.complete_statement(sql[start:search_from]):
+            statements.append(sql[start:search_from])
+            start = search_from
+    if sql[start:].strip():
+        statements.append(sql[start:])
+    return statements
+
+
+class _SqlCommandHandler(coco.TargetHandler[_SqlCommandSpec, _SqlCommandSpec]):
+    """Handler for SQL command attachment states.
+
+    The tracking record is the spec itself: the teardown SQL of a removed or
+    changed attachment is only known from it.
+    """
+
+    _managed_conn: ManagedConnection
+    _sink: coco.TargetActionSink[_SqlCommandAction]
+
+    def __init__(self, managed_conn: ManagedConnection) -> None:
+        self._managed_conn = managed_conn
+        self._sink = coco.TargetActionSink[_SqlCommandAction].from_fn(
+            self._apply_actions
+        )
+
+    def _apply_actions(
+        self, context_provider: ContextProvider, actions: Sequence[_SqlCommandAction]
+    ) -> None:
+        with self._managed_conn.transaction() as conn:
+            for action in actions:
+                # The teardown of the previous state, then the setup of the new one.
+                scripts = [action.prev_teardown_sql]
+                if action.spec is not None:
+                    scripts.append(action.spec.setup_sql)
+                for script in scripts:
+                    for statement in _split_sql_statements(script or ""):
+                        conn.execute(statement)
+
+    def reconcile(
+        self,
+        key: coco.StableKey,
+        desired_state: _SqlCommandSpec | coco.NonExistenceType,
+        prev_possible_records: Collection[_SqlCommandSpec],
+        prev_may_be_missing: bool,
+        /,
+    ) -> coco.TargetReconcileOutput[_SqlCommandAction, _SqlCommandSpec] | None:
+        assert isinstance(key, str)
+        if coco.is_non_existence(desired_state):
+            if not prev_possible_records and not prev_may_be_missing:
+                return None
+            return coco.TargetReconcileOutput(
+                action=_SqlCommandAction(
+                    name=key,
+                    spec=None,
+                    prev_teardown_sql=_collect_teardown_sql(prev_possible_records),
+                ),
+                sink=self._sink,
+                tracking_record=coco.NON_EXISTENCE,
+            )
+
+        if not prev_may_be_missing and all(
+            prev == desired_state for prev in prev_possible_records
+        ):
+            return None
+        return coco.TargetReconcileOutput(
+            action=_SqlCommandAction(
+                name=key,
+                spec=desired_state,
+                prev_teardown_sql=_collect_teardown_sql(prev_possible_records),
+            ),
+            sink=self._sink,
+            tracking_record=desired_state,
+        )
+
+
 class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
     """Handler for row-level target states within a table."""
 
@@ -558,6 +1030,19 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
         for action in deletes:
             conn.execute(sql, list(action.key))
 
+    def attachments(
+        self,
+    ) -> dict[str, _IndexHandler | _FtsIndexHandler | _SqlCommandHandler]:
+        return {
+            "index": _IndexHandler(
+                self._managed_conn, self._table_name, self._is_virtual_table
+            ),
+            "fts_index": _FtsIndexHandler(
+                self._managed_conn, self._table_name, self._is_virtual_table
+            ),
+            "sql_command_attachment": _SqlCommandHandler(self._managed_conn),
+        }
+
     def reconcile(
         self,
         key: coco.StableKey,
@@ -688,7 +1173,14 @@ class _TableAction(NamedTuple):
 
 
 def _drop_table(conn: sqlite3.Connection, table_name: str) -> None:
-    """Drop a table if it exists."""
+    """Drop a table if it exists, with the FTS5 indexes over it.
+
+    SQLite drops a table's indexes and triggers with it. An FTS5 index is a
+    table of its own, and the declarations under a dropped table are not
+    reconciled one by one, so it is dropped here.
+    """
+    for fts_name in _fts_indexes_over(conn, table_name):
+        _drop_fts_index(conn, fts_name)
     qualified_name = _qualified_table_name(table_name)
     conn.execute(f"DROP TABLE IF EXISTS {qualified_name}")
 
@@ -821,6 +1313,37 @@ def _has_shape(actual: _ColumnShape, col: ColumnDef) -> bool:
     )
 
 
+def _drop_column_dependents(
+    conn: sqlite3.Connection, table_name: str, col_name: str
+) -> None:
+    """Drop the declared indexes and FTS5 indexes that use a column about to be dropped.
+
+    SQLite refuses to drop a column that an index or a trigger refers to.
+    Dropping a column invalidates the table's attachments, so they are
+    reconciled after it: one that is still declared is built again, on the
+    column as it is then.
+    """
+    index_prefix = _index_name(table_name, "")
+    index_names = [
+        str(row[1])
+        for row in conn.execute(
+            f"PRAGMA index_list({_qualified_table_name(table_name)})"
+        )
+    ]
+    for index_name in index_names:
+        if index_name.startswith(index_prefix) and any(
+            row[2] == col_name
+            for row in conn.execute(f"PRAGMA index_info({_quoted(index_name)})")
+        ):
+            conn.execute(f"DROP INDEX {_quoted(index_name)}")
+    for fts_name in _fts_indexes_over(conn, table_name):
+        if any(
+            row[1] == col_name
+            for row in conn.execute(f"PRAGMA table_info({_quoted(fts_name)})")
+        ):
+            _drop_fts_index(conn, fts_name)
+
+
 def _apply_column_actions(
     conn: sqlite3.Connection,
     table_name: str,
@@ -849,6 +1372,7 @@ def _apply_column_actions(
             continue
 
         if action == "delete":
+            _drop_column_dependents(conn, table_name, col_name)
             # SQLite 3.35.0+ supports DROP COLUMN
             try:
                 conn.execute(f'ALTER TABLE {qualified_name} DROP COLUMN "{col_name}"')
@@ -863,8 +1387,9 @@ def _apply_column_actions(
                         f"Failed to drop NOT NULL column {col_name!r} from SQLite "
                         f"table {table_name!r}: {e}"
                     ) from e
-                # A nullable leftover (SQLite < 3.35, or an index references the
-                # column) is harmless: rows just leave it NULL.
+                # A nullable leftover (SQLite < 3.35, or an index made outside
+                # CocoIndex references the column) is harmless: rows just leave
+                # it NULL.
                 _logger.warning(
                     "SQLite target: could not drop removed column %r from table %r, "
                     "left in place as unused: %s",
@@ -888,10 +1413,11 @@ def _apply_column_actions(
                 continue
             # SQLite has no ALTER COLUMN TYPE: drop, then re-add. A `replace`
             # always rebuilds, since PRAGMA can't show a change to COLLATE,
-            # DEFAULT or CHECK. A failed DROP (an index references the column, or
+            # DEFAULT or CHECK. A failed DROP (an index made outside CocoIndex references the column, or
             # SQLite < 3.35) fails the action, unless the column already has the
             # desired shape (changed out of band); otherwise the new shape would
             # be recorded while the table keeps the old one.
+            _drop_column_dependents(conn, table_name, col_name)
             try:
                 conn.execute(f'ALTER TABLE {qualified_name} DROP COLUMN "{col_name}"')
             except sqlite3.OperationalError as e:
@@ -1152,6 +1678,133 @@ class TableTarget(
                 value = col.encoder(value)
             out[col_name] = value
         return out
+
+    def _checked_columns(self, columns: Sequence[str]) -> tuple[str, ...]:
+        """The columns an index is declared over, checked against the schema."""
+        if isinstance(columns, str):
+            raise TypeError(
+                f"columns must be a sequence of column names, got the string {columns!r}"
+            )
+        cols = tuple(columns)
+        if not cols:
+            raise ValueError("columns must name at least one column")
+        if len(set(cols)) != len(cols):
+            raise ValueError(f"columns names a column more than once: {list(cols)}")
+        for col in cols:
+            if col not in self._table_schema.columns:
+                raise ValueError(
+                    f"Column {col!r} not found in table schema: "
+                    f"{list(self._table_schema.columns.keys())}"
+                )
+        return cols
+
+    def declare_index(
+        self: "TableTarget[RowT]",
+        *,
+        name: str | None = None,
+        columns: Sequence[str],
+        unique: bool = False,
+    ) -> None:
+        """
+        Declare a secondary (B-tree) index on columns of this table.
+
+        The index is created when declared, rebuilt when its definition changes,
+        and dropped when it is no longer declared. The actual SQLite index is
+        named ``{table_name}__index__{name}``.
+
+        Args:
+            name: Logical index name (defaults to the column names joined by ``_``).
+            columns: Columns to index, in index order.
+            unique: Whether the index is a ``UNIQUE`` index. SQLite then rejects
+                a row whose values in ``columns`` another row already has, and
+                the update that writes it fails.
+        """
+        cols = self._checked_columns(columns)
+        if name is None:
+            name = "_".join(cols)
+        _validate_identifier(name, "index name")
+        att_provider = self._provider.attachment("index")
+        coco.declare_target_state(
+            att_provider.target_state(name, _IndexSpec(columns=cols, unique=unique))
+        )
+
+    def declare_fts_index(
+        self: "TableTarget[RowT]",
+        *,
+        name: str,
+        columns: Sequence[str],
+        tokenize: str = "unicode61",
+        prefix: Sequence[int] = (),
+    ) -> None:
+        """
+        Declare an FTS5 full-text index over text columns of this table.
+
+        The index is an FTS5 table named ``name``, which any SQLite client can
+        query with ``MATCH``, ``bm25()`` and ``snippet()``. It holds the terms
+        only (an external-content table) and stays in sync with this table by
+        triggers, in the transaction of each row change. Its ``rowid`` is the
+        ``rowid`` of the row it indexes, so a query joins the two with
+        ``ON t.rowid = fts.rowid``.
+
+        The index is built from the rows the table holds when declared, built
+        again when its definition changes, and dropped when it is no longer
+        declared or the table is dropped. It is not supported on a ``vec0``
+        virtual table.
+
+        Args:
+            name: Name of the FTS5 table. It must be unique among the tables,
+                views and indexes of the database.
+            columns: Columns to index. They are the columns of the FTS5 table,
+                in this order.
+            tokenize: The FTS5 tokenizer and its options, as in FTS5's
+                ``tokenize`` option: for example ``"porter unicode61"``,
+                ``"unicode61 remove_diacritics 2 tokenchars '-_'"`` or
+                ``"trigram"``.
+            prefix: Prefix lengths to index for faster prefix queries
+                (``term*``), as in FTS5's ``prefix`` option.
+        """
+        _validate_identifier(name, "FTS index name")
+        cols = self._checked_columns(columns)
+        if not isinstance(tokenize, str) or not tokenize.strip():
+            raise ValueError(f"tokenize must name an FTS5 tokenizer, got {tokenize!r}")
+        prefix_lengths = tuple(prefix)
+        for length in prefix_lengths:
+            if not isinstance(length, int) or isinstance(length, bool) or length <= 0:
+                raise ValueError(
+                    f"prefix must hold positive integers, got {list(prefix_lengths)}"
+                )
+        spec = _FtsIndexSpec(columns=cols, tokenize=tokenize, prefix=prefix_lengths)
+        att_provider = self._provider.attachment("fts_index")
+        coco.declare_target_state(att_provider.target_state(name, spec))
+
+    def declare_sql_command_attachment(
+        self: "TableTarget[RowT]",
+        *,
+        name: str,
+        setup_sql: str,
+        teardown_sql: str | None = None,
+    ) -> None:
+        """
+        Declare a SQL command attachment on this table.
+
+        The setup SQL is executed when the attachment is created or changed.
+        The teardown SQL (if provided) is executed when the attachment is removed
+        or before re-running setup on change. Each may hold several statements,
+        separated by ``;``; they run in one transaction.
+
+        Setup can run again without the teardown having run, after the table is
+        rebuilt or in a full reprocess, so write it to be safe to repeat (for
+        example ``CREATE VIEW IF NOT EXISTS``). Dropping the table does not run
+        the teardown.
+
+        Args:
+            name: Attachment name (stable identifier).
+            setup_sql: SQL to execute on creation/change.
+            teardown_sql: SQL to execute on removal/before change (optional).
+        """
+        spec = _SqlCommandSpec(setup_sql=setup_sql, teardown_sql=teardown_sql)
+        att_provider = self._provider.attachment("sql_command_attachment")
+        coco.declare_target_state(att_provider.target_state(name, spec))
 
     def __coco_memo_key__(self) -> str:
         return self._provider.memo_key
