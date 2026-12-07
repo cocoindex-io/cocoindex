@@ -40,7 +40,7 @@ impl EngineProfile for PyEngineProfile {
         records: Vec<DataDepRecord>,
     ) -> Result<impl Future<Output = Result<DataDepsValidation>> + Send + 'static> {
         let (py_verdicts, py_records): (Py<PyDataDepVerdicts>, Py<PyAny>) =
-            Python::attach(|py| -> PyResult<_> {
+            py_attach(|py| -> PyResult<_> {
                 Ok((
                     Py::new(py, PyDataDepVerdicts(verdicts))?,
                     data_deps_to_pylist(py, &records)?.unbind().into_any(),
@@ -53,7 +53,7 @@ impl EngineProfile for PyEngineProfile {
         )?;
         Ok(async move {
             let result = fut.await?;
-            Python::attach(|py| -> PyResult<DataDepsValidation> {
+            py_attach(|py| -> PyResult<DataDepsValidation> {
                 // `(refreshed, can_reuse, states_changed)`; see
                 // `validate_stored_data_deps` in data_dep.py.
                 let tuple = result.bind(py).cast::<pyo3::types::PyTuple>()?;

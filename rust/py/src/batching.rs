@@ -76,7 +76,7 @@ impl Runner for PyRunner {
     ) -> cocoindex_utils::error::Result<impl ExactSizeIterator<Item = Py<PyAny>>> {
         // error!("PyRunner::run() call with input size: {}", inputs.len());
         // Convert inputs to a Python list (as Py<PyAny> which is Send)
-        let py_list: Py<PyAny> = Python::attach(|py| {
+        let py_list: Py<PyAny> = py_attach(|py| {
             pyo3::types::PyList::new(py, inputs.iter().map(|p| p.bind(py)))
                 .map(|list| list.into_any().unbind())
         })
@@ -99,7 +99,7 @@ impl Runner for PyRunner {
         //     inputs.len()
         // );
         // Extract outputs from the returned list
-        Python::attach(|py| {
+        py_attach(|py| {
             let outputs: Vec<Py<PyAny>> = result.extract(py).from_py_result()?;
             Ok(outputs.into_iter())
         })

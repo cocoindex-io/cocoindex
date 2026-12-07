@@ -80,7 +80,7 @@ impl PyStablePathInfoAsyncIterator {
                 None => Err(PyStopAsyncIteration::new_err(())),
                 Some(result) => {
                     let item = result.into_py_result()?;
-                    Python::attach(|py| {
+                    py_attach(|py| {
                         Py::new(
                             py,
                             PyStablePathInfo {
@@ -306,7 +306,7 @@ impl PyStablePathDetailAsyncIterator {
                 None => Err(PyStopAsyncIteration::new_err(())),
                 Some(result) => {
                     let detail = result.into_py_result()?;
-                    Python::attach(|py| {
+                    py_attach(|py| {
                         let converted = convert_detail(py, detail)?;
                         Py::new(py, converted).map(|p| p.into_any())
                     })
@@ -403,7 +403,7 @@ impl PyTargetStateEntryAsyncIterator {
                 None => Err(PyStopAsyncIteration::new_err(())),
                 Some(result) => {
                     let entry = result.into_py_result()?;
-                    Python::attach(|py| {
+                    py_attach(|py| {
                         Py::new(py, convert_target_state_entry(entry)).map(|p| p.into_any())
                     })
                 }
