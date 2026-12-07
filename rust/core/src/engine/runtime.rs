@@ -1,10 +1,36 @@
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+
+use cocoindex_utils::error::Result;
+use cocoindex_utils::internal_error;
+
+/// What a host runs on each thread of the runtime, worker and blocking-pool
+/// threads alike.
+pub struct ThreadHooks {
+    /// Runs on the thread as it starts, before it takes any work.
+    pub on_start: fn(),
+    /// Runs on the thread once it has stopped taking work, before it exits.
+    pub on_stop: fn(),
+}
+
+/// The host's hooks. `None` once the runtime was built without any: the
+/// runtime's threads are created with the hooks it was built with, so hooks
+/// set later would never run.
+static THREAD_HOOKS: OnceLock<Option<ThreadHooks>> = OnceLock::new();
+
+/// Set the hooks for the runtime's threads. Call it before the first
+/// [`get_runtime`]: it fails once the runtime exists, and when hooks are
+/// already set.
+pub fn set_thread_hooks(hooks: ThreadHooks) -> Result<()> {
+    THREAD_HOOKS.set(Some(hooks)).map_err(|_| {
+        internal_error!("runtime thread hooks set twice, or after the runtime was built")
+    })
+}
 
 fn init_runtime() -> Runtime {
     // Initialize tracing subscriber with env filter for log level control // Default to "info" level if RUST_LOG is not set
@@ -19,7 +45,15 @@ fn init_runtime() -> Runtime {
         .with(env_filter)
         .try_init();
 
-    Runtime::new().unwrap()
+    // `Runtime::new()`, plus the host's thread hooks.
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(hooks) = THREAD_HOOKS.get_or_init(|| None) {
+        builder
+            .on_thread_start(hooks.on_start)
+            .on_thread_stop(hooks.on_stop);
+    }
+    builder.build().unwrap()
 }
 
 static TOKIO_RUNTIME: LazyLock<ManuallyDrop<Runtime>> =

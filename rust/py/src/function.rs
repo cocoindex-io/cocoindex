@@ -417,7 +417,7 @@ async fn reserve_memoization_inner(
     let guard =
         cocoindex_core::engine::function::reserve_memoization(&comp_ctx.0, memo_fp.0).await?;
 
-    Python::attach(|py| {
+    py_attach(|py| {
         // Extract cached data (if cache hit) as PyStoredValue objects (not inner Python objects).
         let (
             is_cached,
