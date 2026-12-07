@@ -1323,8 +1323,8 @@ class _TableHandler(coco.TargetHandler[_TableSpec, _TableTrackingRecord, _RowHan
         non_pk_col_by_name = {
             n: c for n, c in schema.columns.items() if n not in pk_cols
         }
-        # Install pgvector before any column DDL: a column added or retyped in
-        # this pass may use `vector`, and `column_actions` follows no order.
+        # Before the loop: the ext entry comes after the column entries, and a
+        # column added in this pass may be a vector.
         if column_actions.get(_EXT_PGVECTOR_SUBKEY, "delete") != "delete":
             await self._ensure_pgvector_extension(conn)
         for sub_key, action in column_actions.items():
