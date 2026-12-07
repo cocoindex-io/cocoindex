@@ -96,7 +96,8 @@ pub fn init_runtime(
 /// hold a Python awaitable (a `process_live` still running, for one), and
 /// dropping one takes the GIL to cancel its Python task: with the GIL held
 /// here, those drops wait out the shutdown timeout and keep their worker
-/// threads running past it.
+/// threads running past it. A stopping runtime thread takes the GIL too, to
+/// destroy the Python thread state it kept (`on_runtime_thread_stop`).
 #[pyfunction]
 pub fn shutdown_tokio_runtime(py: Python<'_>) {
     py.detach(shutdown_runtime);
