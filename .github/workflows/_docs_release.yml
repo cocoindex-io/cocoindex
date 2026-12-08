@@ -39,6 +39,11 @@ jobs:
           # index is read-only with that key.
           COCOINDEX_DOCS_ALGOLIA_APP_ID:  ${{ vars.COCOINDEX_DOCS_ALGOLIA_APP_ID }}
           COCOINDEX_DOCS_ALGOLIA_API_KEY: ${{ vars.COCOINDEX_DOCS_ALGOLIA_API_KEY }}
+          # The address of the site search panel's script. While the
+          # variable is unset the docs keep DocSearch; once it is set,
+          # the search button opens the panel instead
+          # (docs/src/lib/search-mode.ts).
+          COCOINDEX_DOCS_SEARCH_PANEL_URL: ${{ vars.COCOINDEX_DOCS_SEARCH_PANEL_URL }}
         run: npm --prefix docs run build
       - name: Deploy to cocoindex-io/docs gh-pages
         env:
