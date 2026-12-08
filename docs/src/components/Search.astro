@@ -4,17 +4,24 @@
 //
 // The button itself is rendered server-side and styled to match the
 // design system (cream background, hairline border, mono caps row).
-// What a click opens is Algolia DocSearch, which SearchDocSearch.astro
-// loads; without the two Algolia settings the button is disabled.
+// What a click opens is chosen when the docs are built, by the build's
+// environment (`../lib/search-mode.ts`): the site search panel, Algolia
+// DocSearch, or nothing. Each has a component of its own, and only the
+// chosen one is rendered, so a page runs one search's script.
 //
-// Same env var names as the Docusaurus era (commit b8e0eda removed
-// these along with the integration). Visible to `import.meta.env`
-// because astro.config.mjs adds `COCOINDEX_` to vite.envPrefix.
+// The settings are visible to `import.meta.env` because
+// astro.config.mjs adds `COCOINDEX_` to vite.envPrefix.
+import { searchMode } from '../lib/search-mode';
 import SearchDocSearch from './SearchDocSearch.astro';
+import SearchPanel from './SearchPanel.astro';
 
-const APP_ID  = (import.meta.env.COCOINDEX_DOCS_ALGOLIA_APP_ID  ?? '') as string;
-const API_KEY = (import.meta.env.COCOINDEX_DOCS_ALGOLIA_API_KEY ?? '') as string;
-const available = !!APP_ID && !!API_KEY;
+// A panel address that is no address throws here, and fails the build.
+const mode = searchMode({
+  COCOINDEX_DOCS_SEARCH_PANEL_URL: import.meta.env.COCOINDEX_DOCS_SEARCH_PANEL_URL,
+  COCOINDEX_DOCS_ALGOLIA_APP_ID: import.meta.env.COCOINDEX_DOCS_ALGOLIA_APP_ID,
+  COCOINDEX_DOCS_ALGOLIA_API_KEY: import.meta.env.COCOINDEX_DOCS_ALGOLIA_API_KEY,
+});
+const available = mode.kind !== 'none';
 ---
 
 <div class="search-wrap">
@@ -33,4 +40,5 @@ const available = !!APP_ID && !!API_KEY;
   </button>
 </div>
 
-{available && <SearchDocSearch appId={APP_ID} apiKey={API_KEY} />}
+{mode.kind === 'panel' && <SearchPanel script={mode.script} />}
+{mode.kind === 'docsearch' && <SearchDocSearch appId={mode.appId} apiKey={mode.apiKey} />}
