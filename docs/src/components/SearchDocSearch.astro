@@ -1,0 +1,173 @@
+---
+// Algolia DocSearch — opens the standard DocSearch modal from the search
+// buttons, on click or `/` / Cmd+K. Mirrors the Docusaurus-era
+// integration removed in commit b8e0eda; same env vars and indexName
+// (`cocoindex`) so the existing crawler config keeps working.
+//
+// Search.astro renders the button, and this component when the build's
+// settings choose DocSearch. The modal markup + listeners come from
+// `@docsearch/js`, which we import dynamically inside a client
+// `<script>` so the search bundle loads only when the page actually
+// carries the integration.
+//
+// Values inline into the client `<script>` below via `define:vars`.
+// The Algolia "search-only API key" is public by design — the
+// index is read-only with that key.
+export interface Props {
+  appId: string;
+  apiKey: string;
+}
+
+const { appId: APP_ID, apiKey: API_KEY } = Astro.props;
+// Keep in sync with the crawler config
+// (PR #1551 renamed it from `cocoindex`).
+const INDEX   = 'cocoindex';
+---
+
+<!--
+  Two scripts here, on purpose:
+
+  1. The first one is `is:inline` + `define:vars` — that combination
+     emits the values directly into the rendered HTML so they survive
+     to the browser. It just stamps `window.__COCOINDEX_DOCSEARCH__`
+     and exits.
+  2. The second one is a plain `<script>` block. Astro routes plain
+     scripts through Vite, which means bare module specifiers like
+     `@docsearch/js` resolve correctly. (A `define:vars` script is
+     treated as inline and skips Vite — that's why the earlier version
+     hit `Failed to resolve module specifier '@docsearch/js'`.) Astro
+     also dedupes plain scripts across the page, so a Search rendered
+     in both the sidebar and the mobile drawer still registers exactly
+     one click handler.
+-->
+<script is:inline define:vars={{ APP_ID, API_KEY, INDEX }}>
+  window.__COCOINDEX_DOCSEARCH__ = { APP_ID, API_KEY, INDEX };
+</script>
+
+<script>
+  import { accessibleSearchHit } from '../scripts/search-hit';
+  import { installSearchAccessibility } from '../scripts/search-accessibility';
+  import '@docsearch/css';
+  import '../styles/search-accessibility.css';
+
+  type DocSearchConfig = { APP_ID: string; API_KEY: string; INDEX: string };
+
+  declare global {
+    interface Window {
+      __COCOINDEX_DOCSEARCH__?: DocSearchConfig;
+      __docsSearchInit?: boolean;
+    }
+  }
+
+  if (!window.__docsSearchInit) {
+    window.__docsSearchInit = true;
+
+    const cfg = window.__COCOINDEX_DOCSEARCH__ ?? { APP_ID: '', API_KEY: '', INDEX: '' };
+    const hasKeys = !!cfg.APP_ID && !!cfg.API_KEY;
+    const status = document.createElement('span');
+    status.className = 'sr-only';
+    status.setAttribute('role', 'status');
+    document.body.appendChild(status);
+    let returnTo: HTMLElement | null = null;
+
+    // Find DocSearch's own button inside our hidden host. DocSearch
+    // renders synchronously after init(), but a requestAnimationFrame
+    // retry covers any future async-render change.
+    const fireDocSearch = (host: HTMLElement) => {
+      const tryClick = (tries: number) => {
+        const btn = host.querySelector<HTMLElement>('.DocSearch-Button');
+        if (btn) { btn.click(); return; }
+        if (tries <= 0) {
+          console.warn('[CocoIndex docs] DocSearch button not found after init.');
+          return;
+        }
+        requestAnimationFrame(() => tryClick(tries - 1));
+      };
+      tryClick(8);
+    };
+
+    let bootP: Promise<HTMLElement | null> | null = null;
+    const boot = (): Promise<HTMLElement | null> => {
+      if (!hasKeys) {
+        console.warn(
+          '[CocoIndex docs] Algolia search disabled — set ' +
+          'COCOINDEX_DOCS_ALGOLIA_APP_ID and ' +
+          'COCOINDEX_DOCS_ALGOLIA_API_KEY in docs/.env to enable.',
+        );
+        return Promise.resolve(null);
+      }
+      if (bootP) return bootP;
+      bootP = import('@docsearch/js').then(({ default: docsearch }) => {
+        let host = document.getElementById('docsSearchHost');
+        if (!host) {
+          host = document.createElement('div');
+          host.id = 'docsSearchHost';
+          // Off-screen instead of `display: none` so DocSearch's button
+          // still registers layout/clicks.
+          host.style.cssText = 'position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;';
+          document.body.appendChild(host);
+        }
+        docsearch({
+          appId: cfg.APP_ID,
+          apiKey: cfg.API_KEY,
+          indexName: cfg.INDEX,
+          container: host,
+          hitComponent: accessibleSearchHit,
+          // One SDK language per tree: a page in /docs/rust/ searches the
+          // Rust pages, any other page the Python ones. The language comes
+          // from <html data-docs-lang> (DocsLayout). Until the crawler has
+          // indexed /docs/rust/, a Rust search falls back to all hits.
+          transformItems: (items) => {
+            const rust = document.documentElement.dataset.docsLang === 'rust';
+            const inRust = (url: string) => /\/docs\/rust\//.test(url);
+            const mine = items.filter((it) => inRust(it.url) === rust);
+            return rust && mine.length === 0 ? items : mine;
+          },
+        });
+        installSearchAccessibility(host, () => {
+          const target = returnTo;
+          returnTo = null;
+          return target;
+        });
+        return host;
+      }).catch((err: unknown) => {
+        console.error('[CocoIndex docs] DocSearch failed to load:', err);
+        bootP = null;
+        return null;
+      });
+      return bootP;
+    };
+
+    // Delegated click — covers buttons added by re-rendered layouts.
+    document.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      const btn = target?.closest?.('[data-search-btn]');
+      if (!btn || !hasKeys) return;
+      // Close the navigation dialog before opening the search dialog.
+      const sheet = btn.closest('.mobile-sheet');
+      returnTo = sheet ? document.querySelector<HTMLElement>('#menuBtn') : btn as HTMLElement;
+      sheet?.querySelector<HTMLButtonElement>('.mobile-close')?.click();
+      status.textContent = '';
+      boot().then((host) => {
+        if (host) fireDocSearch(host);
+        else {
+          status.textContent = 'Search could not load. Try again.';
+          returnTo?.focus({ preventScroll: true });
+          returnTo = null;
+        }
+      });
+    });
+
+    // Pre-warm on idle so the first click feels instant. DocSearch's
+    // own listeners (Cmd+K, /) only register after this runs.
+    if (hasKeys) {
+      const pre = () => { boot(); };
+      if ('requestIdleCallback' in window) {
+        (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => void })
+          .requestIdleCallback(pre, { timeout: 1500 });
+      } else {
+        setTimeout(pre, 600);
+      }
+    }
+  }
+</script>
