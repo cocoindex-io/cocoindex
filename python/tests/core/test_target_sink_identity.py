@@ -187,6 +187,26 @@ def test_sink_identity_by_callback_value() -> None:
     assert a1._core != b._core
 
 
+def test_bound_method_sinks_share_identity_per_object() -> None:
+    class _Handler:
+        async def apply(
+            self,
+            context_provider: coco.ContextProvider,
+            actions: Collection[Any],
+            /,
+        ) -> None:
+            pass
+
+    first, second = _Handler(), _Handler()
+    # Each `first.apply` is a new bound method object that equals the last one.
+    stored = coco.TargetActionSink.from_async_fn(first.apply)
+    again = coco.TargetActionSink.from_async_fn(first.apply)
+    assert stored._core == again._core
+    assert hash(stored._core) == hash(again._core)
+    # Bound to another object: another identity.
+    assert stored._core != coco.TargetActionSink.from_async_fn(second.apply)._core
+
+
 def test_sink_identity_is_keyed_by_callback_type() -> None:
     # Distinct frozen-dataclass types with equal field values: distinct identities.
     assert (

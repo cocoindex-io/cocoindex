@@ -1902,6 +1902,7 @@ mod tests {
     use crate::state_store::test_support::hold_write_batch;
     use async_trait::async_trait;
     use cocoindex_utils::fingerprint::Fingerprint;
+    use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2097,6 +2098,7 @@ mod tests {
                 reject: false,
                 change_only: false,
                 plans_deletes: false,
+                attachment_types: &[],
             }
         }
     }
@@ -2157,6 +2159,9 @@ mod tests {
         /// hold, and a deletion for one no longer declared.
         change_only: bool,
         plans_deletes: bool,
+        /// The attachment types it reports, each served by a handler that
+        /// shares this one's counter and sink.
+        attachment_types: &'static [&'static str],
     }
 
     impl TargetHandler<TestProfile> for CountingHandler {
@@ -2194,6 +2199,24 @@ mod tests {
                 tracking_record: desired_target_state.map(|_| TestData(Vec::new())),
                 child_invalidation: None,
             }))
+        }
+
+        fn attachments(&self) -> crate::prelude::Result<Vec<(Arc<str>, CountingHandler)>> {
+            Ok(self
+                .attachment_types
+                .iter()
+                .map(|att_type| {
+                    let handler = CountingHandler {
+                        reconcile_calls: self.reconcile_calls.clone(),
+                        sink: self.sink.clone(),
+                        reject: false,
+                        change_only: false,
+                        plans_deletes: false,
+                        attachment_types: &[],
+                    };
+                    (Arc::from(*att_type), handler)
+                })
+                .collect())
         }
     }
 
@@ -3239,6 +3262,7 @@ mod tests {
                                 reject: false,
                                 change_only: false,
                                 plans_deletes: false,
+                                attachment_types: &[],
                             },
                         )?;
                         *child_provider.lock().unwrap() = Some(declare_target_state_with_child(
@@ -3287,6 +3311,7 @@ mod tests {
                             reject: false,
                             change_only: false,
                             plans_deletes: false,
+                            attachment_types: &[],
                         },
                     )?;
                     declare_target_state(
@@ -3422,6 +3447,7 @@ mod tests {
                         reject: false,
                         change_only: true,
                         plans_deletes: true,
+                        attachment_types: &[],
                     },
                 )?;
                 if with_kid {
@@ -3630,6 +3656,7 @@ mod tests {
                 reject: false,
                 change_only: false,
                 plans_deletes: false,
+                attachment_types: &[],
             },
         )
         .unwrap();
@@ -3807,6 +3834,143 @@ mod tests {
         );
     }
 
+    /// A handler reporting `attachment_types`. It and the attachment handlers
+    /// it reports each hold a clone of `counter`, so [`handlers_alive`] tells
+    /// how many of them are left.
+    fn handler_with_attachments(
+        counter: &Arc<AtomicUsize>,
+        attachment_types: &'static [&'static str],
+    ) -> CountingHandler {
+        CountingHandler {
+            reconcile_calls: counter.clone(),
+            sink: TargetActionSinkKeeper::new(NoopSink::default()),
+            reject: false,
+            change_only: false,
+            plans_deletes: false,
+            attachment_types,
+        }
+    }
+
+    fn handlers_alive(counter: &Arc<AtomicUsize>) -> usize {
+        Arc::strong_count(counter) - 1
+    }
+
+    /// A provider and its attachment providers go, with their handlers, once
+    /// the registries that held them are gone. A provider holds its
+    /// attachment providers, and none of them holds it back, which would keep
+    /// both alive for good.
+    #[test]
+    fn a_provider_and_its_attachment_providers_go_with_their_registry() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut registry = TargetStateProviderRegistry::<TestProfile>::default();
+        let tables = registry
+            .register_root(
+                "tables".to_string(),
+                handler_with_attachments(&counter, &["index", "trigger"]),
+            )
+            .unwrap();
+        // As a container's child provider: registered without a handler,
+        // which the run fulfills once the container's sink has provided it.
+        let rows = registry
+            .register_lazy(&tables, StableKey::Str(Arc::from("t1")))
+            .unwrap();
+        rows.fulfill_handler(
+            handler_with_attachments(&counter, &["index", "trigger"]),
+            &mut registry,
+        )
+        .unwrap();
+        // The two providers, and two attachment providers under each.
+        assert_eq!(registry.providers.size(), 6);
+        assert_eq!(handlers_alive(&counter), 6);
+
+        drop((tables, rows, registry));
+        assert_eq!(handlers_alive(&counter), 0);
+    }
+
+    /// What a provider reports of its place under its root provider is
+    /// recorded when it is created, so it holds for a provider whose
+    /// ancestors are gone too: its depth, its stable keys from the root down,
+    /// and the names of the provider-only segments up to the nearest provider
+    /// backed by a declared target state.
+    #[test]
+    fn a_provider_reports_its_ancestry() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut registry = TargetStateProviderRegistry::<TestProfile>::default();
+        let symbol = |name: &str| StableKey::Symbol(Arc::from(name));
+        let tables = registry
+            .register_root(
+                "tables".to_string(),
+                handler_with_attachments(&counter, &["trigger"]),
+            )
+            .unwrap();
+        let rows = registry
+            .register_lazy(&tables, StableKey::Str(Arc::from("t1")))
+            .unwrap();
+        rows.fulfill_handler(
+            handler_with_attachments(&counter, &["index"]),
+            &mut registry,
+        )
+        .unwrap();
+        let attachment = |parent: &TargetStateProvider<TestProfile>, att_type: &str| {
+            registry
+                .providers
+                .get(&parent.target_state_path().concat(&symbol(att_type)))
+                .expect("registered with its parent")
+                .clone()
+        };
+        // An attachment of the root provider, and one of a child provider.
+        let (trigger, index) = (attachment(&tables, "trigger"), attachment(&rows, "index"));
+        let segment = |provider: &TargetStateProvider<TestProfile>| {
+            *provider.target_state_path().as_slice().last().unwrap()
+        };
+        let (tables_segment, trigger_segment, index_segment) =
+            (segment(&tables), segment(&trigger), segment(&index));
+        assert_eq!(handlers_alive(&counter), 4);
+        drop((tables, registry));
+
+        assert_eq!(rows.depth(), 1);
+        assert_eq!(
+            rows.stable_key_chain(),
+            vec![symbol("tables"), StableKey::Str(Arc::from("t1"))]
+        );
+        assert_eq!(trigger.depth(), 1);
+        assert_eq!(
+            trigger.stable_key_chain(),
+            vec![symbol("tables"), symbol("trigger")]
+        );
+        assert_eq!(index.depth(), 2);
+        assert_eq!(index.stable_key(), &symbol("index"));
+        assert_eq!(
+            index.stable_key_chain(),
+            vec![
+                symbol("tables"),
+                StableKey::Str(Arc::from("t1")),
+                symbol("index")
+            ]
+        );
+
+        let segment_names = |provider: &TargetStateProvider<TestProfile>| {
+            let mut names = HashMap::new();
+            provider.collect_provider_only_segment_names(&mut names);
+            names
+        };
+        // Backed by a declared target state: nothing, for it or above it.
+        assert_eq!(segment_names(&rows), HashMap::new());
+        // Up to the root provider.
+        assert_eq!(
+            segment_names(&trigger),
+            HashMap::from([
+                (trigger_segment, symbol("trigger")),
+                (tables_segment, symbol("tables")),
+            ])
+        );
+        // Up to `rows`, which is backed by a declared target state.
+        assert_eq!(
+            segment_names(&index),
+            HashMap::from([(index_segment, symbol("index"))])
+        );
+    }
+
     /// `drop_app` reverts the target states of a root provider that a run
     /// registered at run time (in its build state, not in the environment's
     /// registry): the handler sees a deletion for each of them, and its sink
@@ -3843,6 +4007,7 @@ mod tests {
                             reject: false,
                             change_only: true,
                             plans_deletes: false,
+                            attachment_types: &[],
                         },
                     )?;
                     for key in [0, 1] {
@@ -3914,6 +4079,7 @@ mod tests {
                             reject: false,
                             change_only: true,
                             plans_deletes: false,
+                            attachment_types: &[],
                         },
                     )?;
                     for key in keys {
@@ -4083,6 +4249,7 @@ mod tests {
                     reject,
                     change_only: false,
                     plans_deletes: false,
+                    attachment_types: &[],
                 },
             )
             .unwrap();
@@ -4442,6 +4609,7 @@ mod tests {
                         sink,
                         reject: false,
                         plans_deletes: true,
+                        attachment_types: &[],
                         change_only: false,
                     },
                 )?);
@@ -4553,6 +4721,7 @@ mod tests {
                             reject: false,
                             change_only: false,
                             plans_deletes: true,
+                            attachment_types: &[],
                         },
                     )?;
                     declare_target_state(

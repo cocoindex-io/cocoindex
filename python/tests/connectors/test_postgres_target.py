@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import gc
 import ipaddress
 import uuid
 import warnings
@@ -1860,3 +1861,66 @@ async def test_schema_evolution_under_full_reprocess(pg_env: _PgEnv) -> None:
         assert val == "data1"
     finally:
         await _drop_table(pool, table_name)
+
+
+@pytest.mark.asyncio
+async def test_postgres_repeated_table_mounts_do_not_accumulate_handlers(
+    pg_env: _PgEnv,
+) -> None:
+    """Every update that mounts a table builds the table's row handler, and
+    that handler's attachment handlers, anew. Those of an earlier update are
+    freed, so an app that mounts tables over and over holds a bounded number
+    of them."""
+    from cocoindex.connectors.postgres import _target
+
+    pool = pg_env.pool
+    coco_env = pg_env.coco_env
+    table_names = [_unique_name("test_remount") for _ in range(3)]
+    handler_types = (
+        _target._RowHandler,
+        _target._VectorIndexHandler,
+        _target._SqlCommandHandler,
+    )
+
+    def live_handlers() -> int:
+        return sum(type(obj) in handler_types for obj in gc.get_objects())
+
+    try:
+
+        async def declare_fn() -> None:
+            schema = await postgres.TableSchema.from_class(
+                VectorRow, primary_key=["id"]
+            )
+            for table_name in table_names:
+                table = await postgres.mount_table_target(
+                    _PG_DB_KEY, table_name, schema
+                )
+                table.declare_row(
+                    row=VectorRow(
+                        id="1",
+                        content="alpha",
+                        embedding=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                    )
+                )
+                table.declare_vector_index(
+                    name="idx", column="embedding", metric="cosine", method="hnsw"
+                )
+
+        app = coco.App(
+            coco.AppConfig(name=f"test_remount_{table_names[0]}", environment=coco_env),
+            declare_fn,
+        )
+        # Whatever earlier tests left behind; this test adds nothing lasting
+        # to it. Handlers kept per mount would add `len(table_names) * 3` with
+        # every update.
+        common.collect_garbage()
+        before = live_handlers()
+        for _ in range(5):
+            await app.update()
+        assert common.eventually_after_collection(lambda: live_handlers() <= before)
+
+        for table_name in table_names:
+            assert await _row_count(pool, table_name) == 1
+    finally:
+        for table_name in table_names:
+            await _drop_table(pool, table_name)

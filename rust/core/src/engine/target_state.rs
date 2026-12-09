@@ -246,6 +246,13 @@ impl<Prof: EngineProfile> WeakTargetActionSinkKeeper<Prof> {
             .upgrade()
             .map(|inner| TargetActionSinkKeeper { inner })
     }
+
+    /// Whether the keeper is still alive. Unlike upgrading and dropping the
+    /// result, this can never be what drops the keeper, and with it the
+    /// host's sink, on the calling thread.
+    pub fn is_alive(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
 }
 
 impl<Prof: EngineProfile> PartialEq for TargetActionSinkKeeper<Prof> {
@@ -514,15 +521,18 @@ pub trait TargetHandler<Prof: EngineProfile>: Send + Sync + Sized + 'static {
 }
 
 pub(crate) struct TargetStateProviderInner<Prof: EngineProfile> {
-    parent_provider: Option<TargetStateProvider<Prof>>,
-    stable_key: StableKey,
+    /// The stable keys from the root provider down to this one.
+    ///
+    /// A provider holds no reference to its parent. A parent holds its
+    /// attachment providers (`attachments`), so a reference back up would be
+    /// a cycle that keeps both, and their handlers, alive for good. What a
+    /// provider needs of its ancestors it records when it is created, here
+    /// and in `provider_only_segment_names`.
+    stable_key_chain: Vec<StableKey>,
     target_state_path: TargetStatePath,
-    /// Whether this provider was created for a declared target state (child
-    /// providers from `register_lazy`), as opposed to provider-only segments
-    /// (root providers, attachments). Target-state-backed segments resolve
-    /// via the declaring component's owner-index/tracking records, so they
-    /// need no persisted segment-name entry.
-    backed_by_target_state: bool,
+    /// The segment-name entries of this provider and its ancestors that
+    /// [`TargetStateProvider::collect_provider_only_segment_names`] reports.
+    provider_only_segment_names: Vec<(utils::fingerprint::Fingerprint, StableKey)>,
     handler: OnceLock<Prof::TargetHdl>,
     provider_generation: OnceLock<TargetStateProviderGeneration>,
     attachments: Mutex<HashMap<Arc<str>, TargetStateProvider<Prof>>>,
@@ -534,6 +544,52 @@ pub struct TargetStateProvider<Prof: EngineProfile> {
 }
 
 impl<Prof: EngineProfile> TargetStateProvider<Prof> {
+    /// A provider at `target_state_path`, which ends in the segment of
+    /// `stable_key`, under `parent` (`None` for a root provider).
+    ///
+    /// `backed_by_target_state` tells whether it is created for a declared
+    /// target state (a child provider from `register_lazy`), as opposed to a
+    /// provider-only segment (a root provider, an attachment). A
+    /// target-state-backed segment resolves via the declaring component's
+    /// owner-index/tracking records, so it needs no persisted segment-name
+    /// entry.
+    fn new(
+        parent: Option<&Self>,
+        stable_key: StableKey,
+        target_state_path: TargetStatePath,
+        backed_by_target_state: bool,
+        handler: OnceLock<Prof::TargetHdl>,
+        provider_generation: OnceLock<TargetStateProviderGeneration>,
+    ) -> Self {
+        // This provider's own entry, then those of its ancestors, up to the
+        // nearest provider backed by a declared target state.
+        let mut provider_only_segment_names = Vec::new();
+        if !backed_by_target_state {
+            let segment = *target_state_path
+                .as_slice()
+                .last()
+                .expect("target state path is never empty");
+            provider_only_segment_names.push((segment, stable_key.clone()));
+            if let Some(parent) = parent {
+                provider_only_segment_names
+                    .extend(parent.inner.provider_only_segment_names.iter().cloned());
+            }
+        }
+        let mut stable_key_chain =
+            parent.map_or_else(Vec::new, |parent| parent.inner.stable_key_chain.clone());
+        stable_key_chain.push(stable_key);
+        Self {
+            inner: Arc::new(TargetStateProviderInner {
+                stable_key_chain,
+                target_state_path,
+                provider_only_segment_names,
+                handler,
+                provider_generation,
+                attachments: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
     pub fn target_state_path(&self) -> &TargetStatePath {
         &self.inner.target_state_path
     }
@@ -558,13 +614,17 @@ impl<Prof: EngineProfile> TargetStateProvider<Prof> {
     }
 
     pub fn stable_key(&self) -> &StableKey {
-        &self.inner.stable_key
+        self.inner
+            .stable_key_chain
+            .last()
+            .expect("a provider's stable key chain ends in its own key")
     }
 
     /// The stable keys from the root provider down to this one, joined with
     /// `/`: how messages name a target state (its path is fingerprints).
     pub fn display_name(&self) -> String {
-        self.stable_key_chain()
+        self.inner
+            .stable_key_chain
             .iter()
             .map(|key| key.to_string())
             .collect::<Vec<_>>()
@@ -574,24 +634,11 @@ impl<Prof: EngineProfile> TargetStateProvider<Prof> {
     /// How many providers this one is below a root provider: 0 for a root,
     /// one more for each child or attachment provider below it.
     pub fn depth(&self) -> usize {
-        let mut depth = 0;
-        let mut current = self;
-        while let Some(parent) = &current.inner.parent_provider {
-            depth += 1;
-            current = parent;
-        }
-        depth
+        self.inner.stable_key_chain.len() - 1
     }
 
     pub fn stable_key_chain(&self) -> Vec<StableKey> {
-        let mut chain = vec![self.inner.stable_key.clone()];
-        let mut current = self;
-        while let Some(parent) = &current.inner.parent_provider {
-            chain.push(parent.inner.stable_key.clone());
-            current = parent;
-        }
-        chain.reverse();
-        chain
+        self.inner.stable_key_chain.clone()
     }
 
     /// Collect segment-name entries (lone segment fingerprint → stable key)
@@ -599,30 +646,15 @@ impl<Prof: EngineProfile> TargetStateProvider<Prof> {
     /// backed by a declared target state: that segment resolves via its
     /// declaring component's owner-index/tracking records, and that
     /// component's own pre-commit covers the segments above it. `out` dedups
-    /// across calls; an already-present fingerprint is skipped but the walk
-    /// continues, since providers at different depths can share a segment
-    /// (e.g. the same attachment type on two tables).
+    /// across calls; an already-present fingerprint is skipped but the rest
+    /// are still added, since providers at different depths can share a
+    /// segment (e.g. the same attachment type on two tables).
     pub(crate) fn collect_provider_only_segment_names(
         &self,
         out: &mut HashMap<utils::fingerprint::Fingerprint, StableKey>,
     ) {
-        let mut current = self;
-        loop {
-            if current.inner.backed_by_target_state {
-                return;
-            }
-            let fp = *current
-                .inner
-                .target_state_path
-                .as_slice()
-                .last()
-                .expect("target state path is never empty");
-            out.entry(fp)
-                .or_insert_with(|| current.inner.stable_key.clone());
-            match &current.inner.parent_provider {
-                Some(parent) => current = parent,
-                None => return,
-            }
+        for (segment, stable_key) in &self.inner.provider_only_segment_names {
+            out.entry(*segment).or_insert_with(|| stable_key.clone());
         }
     }
 
@@ -651,31 +683,30 @@ impl<Prof: EngineProfile> TargetStateProvider<Prof> {
         }
 
         let mut attachments = self.inner.attachments.lock().unwrap();
-        let provider_generation = self.provider_generation().cloned().unwrap_or_default();
-
         for (att_type, att_handler) in att_entries {
             if attachments.contains_key(&*att_type) {
                 continue;
             }
-            let symbol_key = StableKey::Symbol(att_type.clone());
-            let target_state_path = self.target_state_path().concat(&symbol_key);
-
-            let provider = TargetStateProvider {
-                inner: Arc::new(TargetStateProviderInner {
-                    parent_provider: Some(self.clone()),
-                    stable_key: symbol_key,
-                    target_state_path: target_state_path.clone(),
-                    backed_by_target_state: false,
-                    handler: OnceLock::from(att_handler),
-                    provider_generation: OnceLock::from(provider_generation.clone()),
-                    attachments: Mutex::new(HashMap::new()),
-                }),
-            };
-
-            registry.add(target_state_path, provider.clone())?;
+            let provider = self.new_attachment_provider(att_type.clone(), att_handler);
+            registry.add(provider.target_state_path().clone(), provider.clone())?;
             attachments.insert(att_type, provider);
         }
         Ok(())
+    }
+
+    /// A provider for the `att_type` attachments of this provider's target
+    /// states, served by `handler`.
+    fn new_attachment_provider(&self, att_type: Arc<str>, handler: Prof::TargetHdl) -> Self {
+        let stable_key = StableKey::Symbol(att_type);
+        let target_state_path = self.target_state_path().concat(&stable_key);
+        Self::new(
+            Some(self),
+            stable_key,
+            target_state_path,
+            false,
+            OnceLock::from(handler),
+            OnceLock::from(self.provider_generation().cloned().unwrap_or_default()),
+        )
     }
 
     /// Get or create an attachment provider for the given type.
@@ -708,32 +739,17 @@ impl<Prof: EngineProfile> TargetStateProvider<Prof> {
                 client_error!("Handler does not support attachment type: {att_type:?}")
             })?;
 
-        let symbol_key = StableKey::Symbol(att_type.into());
-        let target_state_path = self.target_state_path().concat(&symbol_key);
-
-        let provider_generation = self.provider_generation().cloned().unwrap_or_default();
-
-        let provider = TargetStateProvider {
-            inner: Arc::new(TargetStateProviderInner {
-                parent_provider: Some(self.clone()),
-                stable_key: symbol_key,
-                target_state_path: target_state_path.clone(),
-                backed_by_target_state: false,
-                handler: OnceLock::from(att_handler),
-                provider_generation: OnceLock::from(provider_generation),
-                attachments: Mutex::new(HashMap::new()),
-            }),
-        };
-
+        let att_type: Arc<str> = att_type.into();
+        let provider = self.new_attachment_provider(att_type.clone(), att_handler);
         comp_ctx.update_building_state(|building_state| {
             building_state
                 .target_states
                 .provider_registry
-                .add(target_state_path, provider.clone())
+                .add(provider.target_state_path().clone(), provider.clone())
         })?;
 
         let mut attachments = self.inner.attachments.lock().unwrap();
-        attachments.insert(att_type.into(), provider.clone());
+        attachments.insert(att_type, provider.clone());
         Ok(provider)
     }
 }
@@ -777,17 +793,14 @@ impl<Prof: EngineProfile> TargetStateProviderRegistry<Prof> {
     ) -> Result<TargetStateProvider<Prof>> {
         let target_state_path =
             TargetStatePath::new(utils::fingerprint::Fingerprint::from(&name)?, None);
-        let provider = TargetStateProvider {
-            inner: Arc::new(TargetStateProviderInner {
-                parent_provider: None,
-                stable_key: StableKey::Symbol(name.into()),
-                target_state_path: target_state_path.clone(),
-                backed_by_target_state: false,
-                handler: OnceLock::from(handler),
-                provider_generation: OnceLock::new(),
-                attachments: Mutex::new(HashMap::new()),
-            }),
-        };
+        let provider = TargetStateProvider::new(
+            None,
+            StableKey::Symbol(name.into()),
+            target_state_path.clone(),
+            false,
+            OnceLock::from(handler),
+            OnceLock::new(),
+        );
         self.add(target_state_path, provider.clone())?;
         provider.register_all_attachment_providers(self)?;
         Ok(provider)
@@ -799,17 +812,14 @@ impl<Prof: EngineProfile> TargetStateProviderRegistry<Prof> {
         stable_key: StableKey,
     ) -> Result<TargetStateProvider<Prof>> {
         let target_state_path = parent_provider.target_state_path().concat(&stable_key);
-        let provider = TargetStateProvider {
-            inner: Arc::new(TargetStateProviderInner {
-                parent_provider: Some(parent_provider.clone()),
-                stable_key,
-                target_state_path: target_state_path.clone(),
-                backed_by_target_state: true,
-                handler: OnceLock::new(),
-                provider_generation: OnceLock::new(),
-                attachments: Mutex::new(HashMap::new()),
-            }),
-        };
+        let provider = TargetStateProvider::new(
+            Some(parent_provider),
+            stable_key,
+            target_state_path.clone(),
+            true,
+            OnceLock::new(),
+            OnceLock::new(),
+        );
         self.add(target_state_path, provider.clone())?;
         Ok(provider)
     }
