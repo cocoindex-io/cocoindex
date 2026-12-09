@@ -12,6 +12,7 @@ use cocoindex_core::engine::target_state::{
 };
 use futures::FutureExt;
 use pyo3::exceptions::PyDeprecationWarning;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyDict, PyList, PySequence, PyTuple};
 
 use crate::context::{PyComponentProcessorContext, PyFnCallContext};
@@ -24,12 +25,30 @@ use crate::runtime::{PyAsyncContext, PyCallback, python_objects};
 use crate::target_state_codec::{DesiredForReconcile, PyTargetAction, PyTargetStateValue};
 use crate::value::PyStoredValue;
 
-#[pyclass(name = "TargetActionSink", from_py_object)]
-#[derive(Clone)]
+/// The Python-facing sink: the callbacks that make up one batching identity.
+///
+/// It owns its callbacks as Python references of its own and reports them to
+/// the cycle collector (`__traverse__`). A handler that stores a sink built
+/// from its own bound method (`self._sink =
+/// TargetActionSink.from_async_fn(self._apply_actions)`) is therefore in a
+/// reference cycle the collector can see, and is freed once nothing else
+/// holds it.
+///
+/// For the same reason it holds no keeper: a keeper's references to the
+/// callbacks are invisible to the collector. The engine takes the keeper when
+/// a `reconcile()` hands it the sink (see [`Self::keeper`]) and holds it
+/// while it has actions for the sink. That is what keeps the callbacks alive
+/// until those actions are applied, also for a sink constructed on the fly.
+#[pyclass(name = "TargetActionSink", frozen)]
 pub struct PyTargetActionSink {
-    keeper: TargetActionSinkKeeper<PyEngineProfile>,
+    callback: Py<PyAny>,
+    /// Whether the callback is awaited (`new_async`) or called (`new_sync`).
+    is_async: bool,
+    convention: SinkConvention,
 }
 
+/// The engine's side of a sink: what a keeper calls. See
+/// [`PyTargetActionSink`] for who holds the callbacks when.
 pub struct PyTargetActionSinkInner {
     callback: PyCallback,
     convention: SinkConvention,
@@ -59,12 +78,14 @@ enum SinkConvention {
 /// identity. The convention is part of the key because the keeper fixes how
 /// the callback is invoked.
 ///
-/// Entries hold the keeper only weakly, so an idle sink (no pending actions,
-/// no live Python reference) is freed together with its batcher. A live entry
-/// implies no pointer-reuse hazard: the keeper holds its callback strongly,
-/// so while the weak reference upgrades, the keyed address is still that same
-/// callback. Dead entries never match (upgrade fails) and are swept lazily
-/// once the map grows past a doubling threshold.
+/// Entries hold the keeper only weakly, and nothing but the engine holds one
+/// strongly: from the `reconcile()` that returned its sink until the actions
+/// pending for it are applied. The sinks of one key reconciled in that time
+/// share the keeper, and so its batcher; an idle identity has neither. A live
+/// entry implies no pointer-reuse hazard: the keeper holds its callbacks
+/// strongly, so while the weak reference upgrades, the keyed addresses are
+/// still those same callbacks. Dead entries never match (upgrade fails) and
+/// are swept lazily once the map grows past a doubling threshold.
 struct SinkKeeperRegistry {
     map: HashMap<SinkKeeperKey, WeakTargetActionSinkKeeper<PyEngineProfile>>,
     prune_at: usize,
@@ -73,6 +94,9 @@ struct SinkKeeperRegistry {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SinkKeeperKey {
     callback_ptr: usize,
+    /// The same callback object wrapped as sync and as async must not share a
+    /// keeper: the keeper fixes how the callback is invoked.
+    is_async: bool,
     convention: SinkConventionKey,
 }
 
@@ -105,6 +129,14 @@ impl SinkConvention {
             }
         }
     }
+
+    fn clone_ref(&self, py: Python<'_>) -> Self {
+        match self {
+            Self::Leaf => Self::Leaf,
+            Self::LegacySlots => Self::LegacySlots,
+            Self::Factory(child_handler) => Self::Factory(child_handler.clone_ref(py)),
+        }
+    }
 }
 
 const SINK_REGISTRY_MIN_PRUNE_AT: usize = 64;
@@ -129,7 +161,9 @@ impl SinkKeeperRegistry {
         }
         let keeper = TargetActionSinkKeeper::new(make());
         if self.map.len() >= self.prune_at {
-            self.map.retain(|_, weak| weak.upgrade().is_some());
+            // Not `upgrade()`: dropping the result could release a keeper's
+            // callbacks here, running Python code under the registry lock.
+            self.map.retain(|_, weak| weak.is_alive());
             self.prune_at = (self.map.len() * 2).max(SINK_REGISTRY_MIN_PRUNE_AT);
         }
         self.map.insert(key, keeper.downgrade());
@@ -137,13 +171,39 @@ impl SinkKeeperRegistry {
     }
 }
 
-// Sync and async callbacks are interned separately: the same callback object
-// wrapped as sync vs async must not share a keeper, since the keeper fixes how
-// the callback is invoked.
-static SYNC_SINK_REGISTRY: LazyLock<Mutex<SinkKeeperRegistry>> =
+static SINK_KEEPER_REGISTRY: LazyLock<Mutex<SinkKeeperRegistry>> =
     LazyLock::new(|| Mutex::new(SinkKeeperRegistry::new()));
-static ASYNC_SINK_REGISTRY: LazyLock<Mutex<SinkKeeperRegistry>> =
-    LazyLock::new(|| Mutex::new(SinkKeeperRegistry::new()));
+
+impl PyTargetActionSink {
+    /// What identifies this sink's batching identity. The addresses in it
+    /// stay those of its callbacks for as long as the sink holds them.
+    fn key(&self) -> SinkKeeperKey {
+        SinkKeeperKey {
+            callback_ptr: self.callback.as_ptr() as usize,
+            is_async: self.is_async,
+            convention: self.convention.key(),
+        }
+    }
+
+    /// The keeper of this sink's batching identity: the one the engine holds
+    /// already, for this sink or an equal one, or else a new one.
+    fn keeper(&self, py: Python<'_>) -> TargetActionSinkKeeper<PyEngineProfile> {
+        SINK_KEEPER_REGISTRY
+            .lock()
+            .unwrap()
+            .get_or_create(self.key(), || {
+                let callback = Arc::new(self.callback.clone_ref(py));
+                PyTargetActionSinkInner {
+                    callback: if self.is_async {
+                        PyCallback::Async(callback)
+                    } else {
+                        PyCallback::Sync(callback)
+                    },
+                    convention: self.convention.clone_ref(py),
+                }
+            })
+    }
+}
 
 #[pymethods]
 impl PyTargetActionSink {
@@ -154,20 +214,11 @@ impl PyTargetActionSink {
         with_children: bool,
         child_handler: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
-        let convention = SinkConvention::new(with_children, child_handler)?;
-        let key = SinkKeeperKey {
-            callback_ptr: callback.as_ptr() as usize,
-            convention: convention.key(),
-        };
-        let keeper =
-            SYNC_SINK_REGISTRY
-                .lock()
-                .unwrap()
-                .get_or_create(key, || PyTargetActionSinkInner {
-                    callback: PyCallback::Sync(Arc::new(callback)),
-                    convention,
-                });
-        Ok(Self { keeper })
+        Ok(Self {
+            callback,
+            is_async: false,
+            convention: SinkConvention::new(with_children, child_handler)?,
+        })
     }
 
     #[staticmethod]
@@ -177,35 +228,37 @@ impl PyTargetActionSink {
         with_children: bool,
         child_handler: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
-        let convention = SinkConvention::new(with_children, child_handler)?;
-        let key = SinkKeeperKey {
-            callback_ptr: callback.as_ptr() as usize,
-            convention: convention.key(),
-        };
-        let keeper =
-            ASYNC_SINK_REGISTRY
-                .lock()
-                .unwrap()
-                .get_or_create(key, || PyTargetActionSinkInner {
-                    callback: PyCallback::Async(Arc::new(callback)),
-                    convention,
-                });
-        Ok(Self { keeper })
+        Ok(Self {
+            callback,
+            is_async: true,
+            convention: SinkConvention::new(with_children, child_handler)?,
+        })
     }
 
     /// Two sinks are equal iff they share one batching identity: actions
     /// reconciled to them are batched and applied together.
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        match other.cast::<Self>() {
-            Ok(other) => self.keeper == other.borrow().keeper,
-            Err(_) => false,
-        }
+        other
+            .cast::<Self>()
+            .is_ok_and(|other| self.key() == other.get().key())
     }
 
     fn __hash__(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        self.keeper.hash(&mut hasher);
+        self.key().hash(&mut hasher);
         hasher.finish()
+    }
+
+    /// Reports the callbacks to the cycle collector. There is no `__clear__`:
+    /// the references are fixed at construction, so a cycle through a sink
+    /// also runs through an object that was given the sink later (the handler
+    /// storing it), and the collector breaks the cycle there.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.callback)?;
+        if let SinkConvention::Factory(child_handler) = &self.convention {
+            visit.call(child_handler)?;
+        }
+        Ok(())
     }
 }
 
@@ -507,8 +560,10 @@ impl TargetHandler<PyEngineProfile> for PyTargetHandler {
                     }
                 };
                 let sink = get_core_field(py, sink)?
-                    .extract::<PyTargetActionSink>(py)?
-                    .keeper;
+                    .bind(py)
+                    .cast::<PyTargetActionSink>()?
+                    .get()
+                    .keeper(py);
                 let tracking_record = if python_objects().non_existence.is(&state) {
                     None
                 } else {
