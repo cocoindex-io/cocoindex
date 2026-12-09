@@ -392,7 +392,11 @@ async def test_localfs_live_file_gone_within_the_debounce_is_not_processed(
         (tmp_path / "temp.txt").unlink()
         (tmp_path / "b.txt").write_text("b")
         await _wait_for_target_keys({"a.txt", "b.txt"})
-        assert sorted(seen) == ["a.txt", "b.txt"]
+        # Only the files written after the start are counted: on macOS,
+        # FSEvents may replay the write of `a.txt` from just before the watch
+        # started, which applies `a.txt` again after the initial scan.
+        assert "temp.txt" not in seen
+        assert seen.count("b.txt") == 1
 
 
 @pytest.mark.asyncio
