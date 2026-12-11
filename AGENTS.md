@@ -274,7 +274,7 @@ We distinguish between **internal modules** (under packages with `_` prefix, e.g
 
 When adding a new public API (function, class, kwarg, configuration option), prefer the smallest surface that solves the concrete need in front of you. Do not pre-expose tunables, hooks, or alternatives "in case someone needs them." Adding a kwarg later is straightforward and backwards-compatible; removing or renaming one is disruptive. If a knob is currently a hardcoded constant inside the implementation, leave it there until a real use case demands it — at which point promoting it to a kwarg is mechanical. This applies equally to optional parameters, callback hooks, parser/transformer plug-points, and configuration keys.
 
-### General principles (also covered by `/review-changes`)
+### General principles
 
 - **Top-level imports.** Defer to in-function only for a real circular dependency or a heavy import that isn't always needed.
 - **Specific types over `Any`.** Use concrete types — including concrete types from third-party libraries. `Any` only when the type is truly generic and no downstream code needs to downcast it.
