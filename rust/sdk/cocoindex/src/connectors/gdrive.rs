@@ -701,6 +701,10 @@ impl GoogleDriveClient {
                     "fields",
                     "nextPageToken, files(id, name, mimeType, size, modifiedTime, md5Checksum)",
                 ),
+                // Without these, Drive lists no children of a folder that
+                // lives in a shared drive.
+                ("includeItemsFromAllDrives", "true"),
+                ("supportsAllDrives", "true"),
             ]);
             if let Some(t) = &page_token {
                 req = req.query(&[("pageToken", t.as_str())]);
@@ -738,7 +742,7 @@ impl GoogleDriveClient {
                 .inner
                 .http
                 .get(format!("{}/files/{}", self.inner.base_url, file.file_id))
-                .query(&[("alt", "media")]),
+                .query(&[("alt", "media"), ("supportsAllDrives", "true")]),
         };
         let resp = send_with_retry(req.bearer_auth(&token), "drive download").await?;
         let bytes = resp
