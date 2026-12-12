@@ -10,6 +10,7 @@ import boto3
 import pytest
 import pytest_asyncio
 from aiomoto import mock_aws
+from botocore.exceptions import ClientError
 
 from cocoindex.connectors import amazon_s3
 from cocoindex.resources.file import PatternFilePathMatcher
@@ -249,7 +250,19 @@ class TestS3File:
         uri = f"s3://{bucket_name}/empty.bin"
 
         assert await amazon_s3.read(client, uri, size=0) == b""
+        assert await amazon_s3.read(client, uri, size=2) == b""
         assert await amazon_s3.read(client, uri) == b""
+
+    async def test_read_helper_missing_object_raises(
+        self, s3_client: tuple[Any, str]
+    ) -> None:
+        """A sized ``read()`` of a missing object still raises the provider error."""
+        client, bucket_name = s3_client
+
+        with pytest.raises(ClientError) as exc_info:
+            await amazon_s3.read(client, f"s3://{bucket_name}/missing.bin", size=2)
+        assert exc_info.value.response["Error"]["Code"] == "NoSuchKey"
+        assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
 
     async def test_read_text(self, s3_client: tuple[Any, str]) -> None:
         """await read_text() returns file content as text."""
