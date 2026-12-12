@@ -141,7 +141,7 @@ def _memo_helper(x: int) -> int:
 async def _cancels_a_caller(xs: list[int]) -> list[int]:
     _batches.append(sorted(xs))
     await _hold_first_batch(_cancels_a_caller, 3)
-    if xs == [1, 2]:
+    if sorted(xs) == [1, 2]:
         # The caller of 1 gives up while the body serves it, and its component
         # finishes before the body does.
         _tasks[1].cancel()
