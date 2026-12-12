@@ -1848,8 +1848,9 @@ class AsyncFunction(Function[P, R_co]):
             async_ctx,
             caller_ctx._env if caller_ctx is not None else None,
             # Without a runner, the body runs on the GPU share its calls were
-            # made on, if any. A runner is a GPU runner, and takes its own share
-            # out of the caller's (see `runner_for_current_call`).
+            # made on, if any. A GPU runner takes its own share out of the
+            # caller's (see `runner_for_current_call`); a runner of another
+            # kind runs the body as it decides, outside the share.
             held_share() if runner is None else None,
             runner,
             self_obj,

@@ -568,6 +568,26 @@ async def test_gpu_fns_nest_at_any_depth() -> None:
 
 
 @pytest.mark.asyncio
+async def test_batched_gpu_fn_calling_a_batched_gpu_fn_does_not_hang() -> None:
+    """The shape of an embedder that calls a GPU model: the batch of the inner
+    function, made inside the outer's, runs on the outer's share."""
+    configure_gpu_pool(1)
+
+    @coco.fn.as_async(runner=coco.GPU, batching=True)
+    def inner(items: list[int]) -> list[int]:
+        return [x * 2 for x in items]
+
+    @coco.fn.as_async(runner=coco.GPU, batching=True)
+    async def outer(items: list[int]) -> list[int]:
+        return [await inner(x) + 1 for x in items]
+
+    results = await asyncio.wait_for(
+        asyncio.gather(*(outer(x) for x in range(4))), _LEAK_TIMEOUT_SECS
+    )
+    assert results == [1, 3, 5, 7]
+
+
+@pytest.mark.asyncio
 async def test_gpu_fn_called_through_a_batched_fn_runs_on_callers_share() -> None:
     """A batched function without a runner, called inside a GPU function, runs
     its body on that function's share, and so does a GPU function it calls.

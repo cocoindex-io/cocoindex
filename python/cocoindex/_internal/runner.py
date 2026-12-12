@@ -2,6 +2,8 @@
 Runner base class and GPU runner implementation.
 
 Runners execute functions in specific contexts. Each runner owns a BatchQueue.
+A GPU function called inside another runs on a share taken out of its caller's,
+through a `_NestedGPURunner` (see `runner_for_current_call`).
 
 The GPU runner supports multiple GPUs and fractional GPU allocations.
 Configure the GPU pool size via the COCOINDEX_NUM_GPUS environment variable
@@ -29,9 +31,9 @@ from . import core
 P = ParamSpec("P")
 R = TypeVar("R")
 
-# Flag indicating if we're running inside a subprocess (GPU runner)
-# When True, @coco.fn decorators should execute the raw function
-# without batching/runner/memo since those are already handled by the parent.
+# Whether this process is a GPU runner's subprocess worker. There a sync @coco.fn
+# runs as the raw function, without memoization, which the parent handles; a GPU
+# function called there takes its share out of its caller's, as in-process.
 _in_subprocess: bool = False
 
 
@@ -422,6 +424,7 @@ class GPUShare:
         """Undo one `hold`; the share goes back if its call has finished and
         this was the last hold."""
         with self._lock:
+            assert self._taken > 0, "give_back() without a hold()"
             self._taken -= 1
             done = self._finished and self._taken == 0
         if done:
@@ -618,10 +621,14 @@ class GPURunner(Runner):
         return GPURunner(fraction=fraction)
 
     def _should_use_subprocess(self) -> bool:
-        """Check if subprocess mode is enabled (reads env var lazily on first call)."""
+        """Check if subprocess mode is enabled (reads env var lazily on first call).
+
+        Never in a worker, which inherits the variable: a call there runs in it.
+        """
         if self._use_subprocess is None:
             self._use_subprocess = (
                 os.environ.get("COCOINDEX_RUN_GPU_IN_SUBPROCESS") == "1"
+                and not _in_subprocess
             )
         return self._use_subprocess
 
@@ -711,14 +718,17 @@ class _NestedGPURunner(Runner):
         self._runner = runner
         self._fraction = min(runner._fraction, share.fraction)
 
+    # In both methods, `take` returns None once the caller's call has finished
+    # since this call was made: a batch on its share that runs after the caller
+    # returned or was cancelled, or a call from a task the caller started that
+    # runs on after it.
+    # The call then takes a share from the pool, as a call made outside would.
+
     async def run(
         self, fn: Callable[P, Coroutine[Any, Any, R]], *args: P.args, **kwargs: P.kwargs
     ) -> R:
         share = await self._share.take(self._fraction)
         if share is None:
-            # The caller's call has finished since this call was made (a batch
-            # on its share that runs after it returned or was cancelled): take
-            # a share from the pool.
             return await self._runner.run(fn, *args, **kwargs)
         return await _run_on_share(share, fn, *args, **kwargs)
 
