@@ -15,6 +15,7 @@ import functools
 import os
 import pickle
 import threading
+import traceback
 import multiprocessing as mp
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
@@ -209,23 +210,89 @@ def _start_parent_watchdog(parent_pid: int) -> None:
     threading.Thread(target=_watch, name="parent-watchdog", daemon=True).start()
 
 
-def _execute_in_subprocess(payload_bytes: bytes) -> bytes:
-    """Run in subprocess: unpack, execute, return pickled result."""
-    fn, args, kwargs, gpu_ids, fraction = pickle.loads(payload_bytes)
-    # ContextVars do not cross a process boundary, so the parent's assignment
-    # travels in the payload and is re-established here.
-    _current_gpus.set(gpu_ids)
-    _current_gpu_fraction.set(fraction)
-    result = fn(*args, **kwargs)
-    # Handle async callables (functions or callable objects with async __call__)
-    if asyncio.iscoroutine(result):
-        result = asyncio.run(result)
-    return pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL)
+class _RemoteTraceback(Exception):
+    """The worker's traceback, set as the `__cause__` of the exception it raised."""
+
+    def __init__(self, tb: str) -> None:
+        self.tb = tb
+
+    def __str__(self) -> str:
+        return self.tb
+
+
+class _CallFailed(NamedTuple):
+    """An exception a call raised in its worker, as the worker sends it back.
+
+    The worker pickles the exception itself rather than leaving it to the executor.
+    The executor unpickles what a worker sends on its own result thread, and an
+    exception that pickles but cannot be unpickled there (such as one whose
+    constructor takes arguments that pickling does not restore) would mark the
+    worker broken: the executor would kill it and fail every call on it with
+    `BrokenProcessPool`.
+    """
+
+    # The pickled exception, or `None` if it could not be pickled.
+    exception: bytes | None
+    # The exception's type and message, for when it cannot be rebuilt.
+    description: str
+    traceback: str
+
+    @staticmethod
+    def capture(exc: BaseException) -> _CallFailed:
+        """In the worker: record `exc` in a form that always reaches the caller."""
+        try:
+            pickled: bytes | None = pickle.dumps(exc, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            pickled = None
+        name = f"{type(exc).__module__}.{type(exc).__qualname__}"
+        try:
+            description = f"{name}: {exc}"
+        except Exception:
+            description = name
+        # Framed as `concurrent.futures` frames a worker's traceback.
+        tb = '\n"""\n' + "".join(traceback.format_exception(exc)) + '"""'
+        return _CallFailed(pickled, description, tb)
+
+    def rebuild(self) -> BaseException:
+        """In the caller: the exception to raise, with the worker's traceback as its
+        cause. One that cannot be rebuilt here is replaced by a `RuntimeError` that
+        names it."""
+        exc: object = None
+        if self.exception is not None:
+            try:
+                exc = pickle.loads(self.exception)
+            except Exception:
+                pass
+        if not isinstance(exc, BaseException):
+            exc = RuntimeError(
+                f"the GPU function raised {self.description}, which could not be "
+                "passed back from its subprocess"
+            )
+        exc.__cause__ = _RemoteTraceback(self.traceback)
+        return exc
+
+
+def _execute_in_subprocess(payload_bytes: bytes) -> bytes | _CallFailed:
+    """Run in subprocess: unpack, execute, return the pickled result, or the
+    exception the call raised."""
+    try:
+        fn, args, kwargs, gpu_ids, fraction = pickle.loads(payload_bytes)
+        # ContextVars do not cross a process boundary, so the parent's assignment
+        # travels in the payload and is re-established here.
+        _current_gpus.set(gpu_ids)
+        _current_gpu_fraction.set(fraction)
+        result = fn(*args, **kwargs)
+        # Handle async callables (functions or callable objects with async __call__)
+        if asyncio.iscoroutine(result):
+            result = asyncio.run(result)
+        return pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL)
+    except BaseException as exc:
+        return _CallFailed.capture(exc)
 
 
 class _Submission(NamedTuple):
     worker: _Worker
-    future: Future[bytes]
+    future: Future[bytes | _CallFailed]
 
 
 def _submit(gpu_id: int, payload: bytes) -> _Submission:
@@ -273,6 +340,11 @@ async def execute_in_subprocess(
     engine handles that like any failed component: nothing is written or memoized
     for it, and the next update retries it. Only a call that never reached its
     worker, because the worker had already died while idle, is given to another.
+
+    An exception the function raises reaches the caller with the worker's traceback
+    as its cause, and the worker stays. One that cannot be passed back, because it
+    fails to pickle in the worker or to unpickle here, is replaced by a
+    ``RuntimeError`` that names it.
     """
     gpu_id = gpu_ids[0]
     try:
@@ -284,7 +356,7 @@ async def execute_in_subprocess(
         release()
         raise
 
-    def _on_done(_: Future[bytes]) -> None:
+    def _on_done(_: Future[bytes | _CallFailed]) -> None:
         try:
             # The worker is marked idle before the GPU goes back, so the call that the
             # release admits finds it idle instead of starting another worker.
@@ -297,8 +369,10 @@ async def execute_in_subprocess(
     # worker is still on it. Added before `wrap_future` adds its own callback, so
     # the GPU is back in the pool by the time the caller sees the result.
     future.add_done_callback(_on_done)
-    result_bytes = await asyncio.wrap_future(future)
-    return pickle.loads(result_bytes)  # type: ignore[no-any-return]
+    outcome = await asyncio.wrap_future(future)
+    if isinstance(outcome, _CallFailed):
+        raise outcome.rebuild()
+    return pickle.loads(outcome)  # type: ignore[no-any-return]
 
 
 def in_subprocess() -> bool:

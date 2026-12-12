@@ -1220,6 +1220,8 @@ Each GPU gets its own workers. A call runs on an idle worker of its GPU, and a n
 Cancelling a call returns right away, but its GPU is not released until the worker finishes. A worker that has already started cannot be interrupted, so the capacity stays held; otherwise the next call would be admitted onto a card that is still busy. A worker that is still running also keeps the process from exiting until it finishes.
 
 A call whose worker dies fails with `BrokenProcessPool` and is not retried: the component fails, nothing is written or memoized for it, and the next `app.update()` retries it cleanly. Calls on other workers keep running. If a worker dies while idle, the next call on that GPU goes to another worker, unless it reaches the dead one in the moment before the death is noticed, in which case that call fails too.
+
+An exception your function raises reaches the caller with its own type and message, and with the worker's traceback as its cause; the worker keeps running. An exception that pickling cannot carry back, such as one whose constructor takes arguments that pickling does not restore, arrives as a `RuntimeError` that names its type and message.
 :::
 
 </Lang>
