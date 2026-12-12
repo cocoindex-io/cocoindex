@@ -1034,14 +1034,13 @@ async def test_batching_clears_idle_batcher() -> None:
     """A batcher is dropped once no call is in flight against it."""
     assert _idle_double._batchers == {}  # type: ignore[attr-defined]
     assert await _idle_double(5) == 10
-    # The only call has drained -> no stale batcher left behind, nor its queue.
+    # The only call has drained -> no stale batcher left behind.
     assert _idle_double._batchers == {}  # type: ignore[attr-defined]
-    assert _idle_double._queues == {}  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
 async def test_batcher_that_fails_to_start_leaves_nothing_behind() -> None:
-    """A call whose batcher cannot be created leaves no batcher or queue."""
+    """A call whose batcher cannot be created leaves no batcher behind."""
 
     def not_a_limiter(_: object) -> Any:
         return "not a limiter"
@@ -1053,7 +1052,6 @@ async def test_batcher_that_fails_to_start_leaves_nothing_behind() -> None:
     with pytest.raises(TypeError, match="must return a RateLimiter"):
         await misconfigured(1)
     assert misconfigured._batchers == {}  # type: ignore[attr-defined]
-    assert misconfigured._queues == {}  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -1071,12 +1069,14 @@ async def test_batching_shares_batcher_while_in_flight() -> None:
     task3 = asyncio.create_task(tracked_double(3))
 
     # All three in-flight calls share one batcher slot, refcounted to 3.
-    await wait_for_condition(
-        lambda: (
-            len(tracked_double._batchers) == 1
-            and next(iter(tracked_double._batchers.values())).in_flight == 3
-        )
-    )
+    def _slots() -> list[Any]:
+        return [
+            slot
+            for group in tracked_double._batchers.values()
+            for slot in group.by_env.values()
+        ]
+
+    await wait_for_condition(lambda: len(_slots()) == 1 and _slots()[0].in_flight == 3)
 
     tracker.input_events[1].set()
     for v in [2, 3]:

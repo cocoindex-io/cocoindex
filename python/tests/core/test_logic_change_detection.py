@@ -1510,7 +1510,11 @@ _body_fn: Any = None
 def _queued_calls(fn: Any) -> int:
     """How many calls to `fn` have reached its batchers."""
     with fn._batchers_lock:
-        return sum(slot.in_flight for slot in fn._batchers.values())
+        return sum(
+            slot.in_flight
+            for group in fn._batchers.values()
+            for slot in group.by_env.values()
+        )
 
 
 def _hold_first_batch_sync() -> None:
