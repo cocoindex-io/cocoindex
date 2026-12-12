@@ -145,7 +145,8 @@ def _finish_call(gpu_id: int, worker: _Worker) -> None:
     """Take a finished call off `worker`, and drop the worker if its process died.
 
     Usually runs on the worker's own management thread, as a done callback; it runs
-    on the event loop when `submit` fails or a call is cancelled before it starts. A
+    on the event loop when `submit` fails, when a call is cancelled before it starts,
+    or when a call has finished before the callback is added. A
     broken worker's executor fails the calls on it and then terminates its process,
     so all that is left is to drop it. Shutting it down from a done callback would
     wait on this very thread: CPython 3.13+, and 3.12 since a patch release, hold the

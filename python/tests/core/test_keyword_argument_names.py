@@ -11,18 +11,24 @@ import asyncio
 import datetime
 import inspect
 import itertools
+import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 
 import cocoindex as coco
-from cocoindex._internal.function import AsyncFunction, SyncFunction
-from cocoindex._internal.logic_propagated_to_callers import (
-    _AsyncPropagatedCallback,
-    _SyncPropagatedCallback,
+from cocoindex._internal import api as api_module
+from cocoindex._internal import app as app_module
+from cocoindex._internal import function as function_module
+from cocoindex._internal import live_component as live_component_module
+from cocoindex._internal import (
+    logic_propagated_to_callers as logic_propagated_to_callers_module,
 )
+from cocoindex._internal import runner as runner_module
+from cocoindex._internal.function import _BoundAsyncMethod, _BoundSyncMethod
+from cocoindex._internal.logic_propagated_to_callers import _SyncPropagatedCallback
 from cocoindex._internal.runner import GPURunner
 
 from tests import common
@@ -38,7 +44,8 @@ _KWARGS: dict[str, int] = {
 }
 
 
-# A method's first parameter is already `self`, in plain Python too.
+# A method whose receiver is named `self` can't take a `self` keyword, in plain
+# Python either.
 _METHOD_KWARGS = {name: i for name, i in _KWARGS.items() if name != "self"}
 
 
@@ -60,6 +67,27 @@ class _Holder:
         return kwargs
 
 
+class _OtherReceiver:
+    """Its methods' receiver isn't named `self`, so they can take a `self` keyword."""
+
+    @coco.fn
+    def echo(this, **kwargs: int) -> dict[str, int]:
+        return kwargs
+
+    @coco.fn
+    async def aecho(this, **kwargs: int) -> dict[str, int]:
+        return kwargs
+
+
+def _other_receiver_on_gpu() -> Callable[..., Any]:
+    class _OnGPU:
+        @coco.fn.as_async(runner=GPURunner(fraction=1.0))
+        def echo(this, **kwargs: int) -> dict[str, int]:
+            return kwargs
+
+    return _OnGPU().echo
+
+
 # Built fresh for each call: a runner's batch queue is bound to its first event loop.
 _FUNCTIONS: dict[str, Callable[[], Callable[..., Any]]] = {
     "sync": lambda: coco.fn(_echo),
@@ -78,6 +106,13 @@ _FUNCTIONS: dict[str, Callable[[], Callable[..., Any]]] = {
     ),
     "method": lambda: _Holder().echo,
     "async method": lambda: _Holder().aecho,
+    "method, receiver `this`": lambda: _OtherReceiver().echo,
+    "async method, receiver `this`": lambda: _OtherReceiver().aecho,
+    "method, receiver `this`, .as_async()": lambda: _OtherReceiver().echo.as_async,
+    "async method, receiver `this`, .as_async()": lambda: (
+        _OtherReceiver().aecho.as_async
+    ),
+    "GPU runner method, receiver `this`": _other_receiver_on_gpu,
     "logic_propagated_to_callers": lambda: coco.logic_propagated_to_callers(_echo),
     "logic_propagated_to_callers, async": lambda: (
         coco.logic_propagated_to_callers(_aecho)
@@ -100,7 +135,7 @@ def test_a_function_receives_keyword_arguments_named_like_wrapper_parameters(
 ) -> None:
     monkeypatch.delenv("COCOINDEX_RUN_GPU_IN_SUBPROCESS", raising=False)
     make = _FUNCTIONS[variant]
-    kwargs = _METHOD_KWARGS if "method" in variant else _KWARGS
+    kwargs = _METHOD_KWARGS if variant in ("method", "async method") else _KWARGS
 
     if variant not in _IN_APP_ONLY:
         # Called directly, outside any app.
@@ -242,30 +277,72 @@ def test_live_mount_each_passes_keyword_arguments_named_like_its_parameters() ->
     assert _MOUNTED == {"live mount_each": _MOUNT_KWARGS}
 
 
+# The modules whose functions and methods forward `*args, **kwargs`.
+_FORWARDING_MODULES = (
+    api_module,
+    app_module,
+    function_module,
+    live_component_module,
+    logic_propagated_to_callers_module,
+    runner_module,
+)
+
+
+def _with_overloads(
+    name: str, fn: Callable[..., Any]
+) -> Iterator[tuple[str, Callable[..., Any]]]:
+    yield name, fn
+    for i, overload in enumerate(typing.get_overloads(fn)):
+        yield f"{name} overload {i}", overload
+
+
 def _forwarding_callables() -> dict[str, Callable[..., Any]]:
+    """Every function and method of these modules that takes `*args, **kwargs`.
+
+    Found rather than listed, so a forwarder added later is checked too.
+    """
+    found: dict[str, Callable[..., Any]] = {}
+
+    def _add(name: str, fn: Any, module: types.ModuleType) -> None:
+        if isinstance(fn, (staticmethod, classmethod)):
+            fn = fn.__func__
+        if not inspect.isfunction(fn) or fn.__module__ != module.__name__:
+            return
+        for label, f in _with_overloads(name, fn):
+            kinds = {p.kind for p in inspect.signature(f).parameters.values()}
+            if {
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            } <= kinds:
+                found[label] = f
+
+    for module in _FORWARDING_MODULES:
+        for name, obj in vars(module).items():
+            if inspect.isclass(obj) and obj.__module__ == module.__name__:
+                for attr, member in vars(obj).items():
+                    _add(f"{module.__name__}.{name}.{attr}", member, module)
+            else:
+                _add(f"{module.__name__}.{name}", obj, module)
+    # Defined inside `auto_refresh`, so not a module attribute.
     auto_refresh = coco.auto_refresh(_record_plain, interval=datetime.timedelta(1))
-    callables: dict[str, Callable[..., Any]] = {
-        "coco.map": coco.map,
-        "Runner.run": coco.Runner.run,
-        "Runner.run_sync_fn": coco.Runner.run_sync_fn,
-        "GPURunner.run": GPURunner.run,
-        "GPURunner.run_sync_fn": GPURunner.run_sync_fn,
-        "SyncFunction.__call__": SyncFunction.__call__,
-        "SyncFunction.as_async": SyncFunction.as_async,
-        "AsyncFunction.__call__": AsyncFunction.__call__,
-        "AsyncFunction.as_async": AsyncFunction.as_async,
-        "AsyncFunction._execute": AsyncFunction._execute,
-        "AsyncFunction._execute_orig_async_fn": AsyncFunction._execute_orig_async_fn,
-        "AsyncFunction._execute_orig_sync_fn": AsyncFunction._execute_orig_sync_fn,
-        "LiveComponentOperator.update": coco.LiveComponentOperator.update,
-        "logic_propagated_to_callers": _SyncPropagatedCallback.__call__,
-        "logic_propagated_to_callers, async": _AsyncPropagatedCallback.__call__,
-        "auto_refresh": auto_refresh.__init__,
-    }
-    for api in (coco.mount, coco.use_mount, coco.mount_each):
-        for i, overload in enumerate(typing.get_overloads(api)):
-            callables[f"coco.{api.__name__} overload {i}"] = overload
-    return callables
+    found["auto_refresh"] = auto_refresh.__init__
+    return found
+
+
+def test_forwarding_callables_are_found() -> None:
+    """The search above finds the forwarders, the ones fixed here included."""
+    found = _forwarding_callables().values()
+    for fn in (
+        coco.map,
+        coco.LiveComponentOperator.update,
+        coco.Runner.run,
+        GPURunner.run_sync_fn,
+        _BoundSyncMethod.__call__,
+        _BoundAsyncMethod._execute_orig_sync_fn,
+        _SyncPropagatedCallback.__call__,
+        *typing.get_overloads(coco.mount),
+    ):
+        assert fn in found, fn
 
 
 def test_forwarding_callables_take_their_own_parameters_positionally() -> None:
