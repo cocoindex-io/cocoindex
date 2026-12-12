@@ -86,6 +86,9 @@ class Runner(ABC):
 
         This is async to avoid blocking the event loop while waiting for execution.
         The function itself is sync but execution may involve I/O (e.g., subprocess).
+        Run it in-process in a copy of the caller's context, as `asyncio.to_thread`
+        does: the body reads its caller's context values and records what it calls
+        into the caller's memo through that context.
         """
         ...
 

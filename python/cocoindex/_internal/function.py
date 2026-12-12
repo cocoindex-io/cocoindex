@@ -1377,7 +1377,7 @@ class _BoundAsyncMethod(Generic[SelfT]):
 class _BatcherSlot(Generic[R]):
     """A batcher plus a count of in-flight calls currently sharing it.
 
-    A batcher is kept in `_batchers` only while at least one call is in flight,
+    A batcher is kept in its `_BatcherGroup` only while at least one call is in flight,
     so concurrent calls with the same key batch together. Once the last call
     drains (see `_release_batcher`), the slot is removed. This keeps idle
     batchers from accumulating, and — since the key embeds `id(self_obj)` —
@@ -1385,31 +1385,30 @@ class _BatcherSlot(Generic[R]):
     same `id` after the previous one was garbage-collected.
     """
 
-    __slots__ = ("batcher", "in_flight", "queue_key")
+    __slots__ = ("batcher", "in_flight")
 
     batcher: core.Batcher[Any, R]
     in_flight: int
-    # The key of the shared queue in `_queues` the batcher uses, if any.
-    queue_key: object | None
 
-    def __init__(self, batcher: core.Batcher[Any, R], queue_key: object | None) -> None:
+    def __init__(self, batcher: core.Batcher[Any, R]) -> None:
         self.batcher = batcher
         self.in_flight = 0
-        self.queue_key = queue_key
 
 
-class _QueueSlot:
-    """A queue shared by the batchers of one function that differ only in the
-    environment their calls come from, plus a count of those batchers."""
+class _BatcherGroup:
+    """The batchers of one function/self/extra-arguments key, one per
+    environment, and the queue they share."""
 
-    __slots__ = ("queue", "num_batchers")
+    __slots__ = ("queue", "by_env")
 
     queue: core.BatchQueue
-    num_batchers: int
+    # Keyed by `id()` of the environment the calls are made in, ``None`` for
+    # calls made outside any component.
+    by_env: dict[int | None, _BatcherSlot[Any]]
 
-    def __init__(self) -> None:
-        self.queue = core.BatchQueue()
-        self.num_batchers = 0
+    def __init__(self, queue: core.BatchQueue) -> None:
+        self.queue = queue
+        self.by_env = {}
 
 
 class _BatchCall(NamedTuple):
@@ -1474,7 +1473,6 @@ class AsyncFunction(Function[P, R_co]):
         "_has_self",
         "_batchers",
         "_batchers_lock",
-        "_queues",
         "_return_deserializer",
         "_return_deserializer_lock",
     )
@@ -1495,10 +1493,8 @@ class AsyncFunction(Function[P, R_co]):
     _return_deserializer: DeserializeFn | None
     _return_deserializer_lock: threading.Lock
 
-    _batchers: dict[object, _BatcherSlot[R_co]]
+    _batchers: dict[object, _BatcherGroup]
     _batchers_lock: threading.Lock
-    # Shared queues of `_batchers`, by their key; guarded by `_batchers_lock`.
-    _queues: dict[object, _QueueSlot]
 
     def __init__(
         self,
@@ -1564,7 +1560,6 @@ class AsyncFunction(Function[P, R_co]):
         self._has_self = _has_self_parameter(fn) if (batching or runner) else False
         self._batchers = {}
         self._batchers_lock = threading.Lock()
-        self._queues = {}
 
     @property
     def _resolved_return_deserializer(self) -> DeserializeFn:
@@ -1945,23 +1940,19 @@ class AsyncFunction(Function[P, R_co]):
         """Whether this function uses batching or runner."""
         return self._batching or self._runner is not None
 
-    def _get_batcher_key(
+    def _get_batcher_group_key(
         self,
-        env: Environment | None,
         gpu_share: GPUShare | None,
         runner: Runner | None,
         self_obj: Any,
         extra_args: tuple[Any, ...],
         extra_kwargs: tuple[tuple[str, Any], ...],
     ) -> object:
-        """Key for batcher lookup. With ``env`` and ``runner`` None, also the
-        key of the queue the function's batchers on ``gpu_share``, for
-        ``self_obj`` and these extra arguments, share (see `_queues`)."""
-        env_id = id(env) if env is not None else None
+        """Key of the `_BatcherGroup` for calls on ``gpu_share`` through
+        ``runner``, for ``self_obj`` and these extra arguments."""
         if self_obj is not None:
             return (
                 id(self._any_fn),
-                env_id,
                 gpu_share,
                 runner,
                 id(self_obj),
@@ -1969,14 +1960,7 @@ class AsyncFunction(Function[P, R_co]):
                 extra_kwargs,
             )
         else:
-            return (
-                id(self._any_fn),
-                env_id,
-                gpu_share,
-                runner,
-                extra_args,
-                extra_kwargs,
-            )
+            return (id(self._any_fn), gpu_share, runner, extra_args, extra_kwargs)
 
     def _acquire_batcher(
         self,
@@ -1987,7 +1971,7 @@ class AsyncFunction(Function[P, R_co]):
         self_obj: Any,
         extra_args: tuple[Any, ...] = (),
         extra_kwargs: dict[str, Any] | None = None,
-    ) -> tuple[object, core.Batcher[Any, R_co]]:
+    ) -> tuple[tuple[object, int | None], core.Batcher[Any, R_co]]:
         """Get or create the batcher for this function/self combination, and
         mark one more in-flight call against it. Only a batched function has
         batchers.
@@ -2013,13 +1997,17 @@ class AsyncFunction(Function[P, R_co]):
         if extra_kwargs is None:
             extra_kwargs = {}
         extra_kwargs_key = tuple(sorted(extra_kwargs.items()))
-        batcher_key = self._get_batcher_key(
-            env, gpu_share, runner, self_obj, extra_args, extra_kwargs_key
+        group_key = self._get_batcher_group_key(
+            gpu_share, runner, self_obj, extra_args, extra_kwargs_key
         )
+        env_id = id(env) if env is not None else None
         with self._batchers_lock:
-            slot = self._batchers.get(batcher_key, None)
+            group = self._batchers.get(group_key)
+            slot = group.by_env.get(env_id) if group is not None else None
             if slot is None:
-                if runner is not None:
+                if group is not None:
+                    queue = group.queue
+                elif runner is not None:
                     # Share the runner's queue, so the batches of every function
                     # on the runner aggregate and run one after another.
                     #
@@ -2029,61 +2017,41 @@ class AsyncFunction(Function[P, R_co]):
                     # partial batches to run in parallel — a trade-off between
                     # batch size (GPU utilization) and parallelism (latency).
                     # Tracked as future work.
-                    slot = _BatcherSlot(
-                        self._create_batcher(
-                            async_ctx,
-                            runner.get_queue(),
-                            None,
-                            runner,
-                            self_obj,
-                            extra_args,
-                            extra_kwargs,
-                        ),
-                        None,
-                    )
+                    queue = runner.get_queue()
                 else:
-                    # Batchers that differ only in the environment share one
-                    # queue, so `max_in_flight` bounds the function's batches
-                    # wherever its calls come from, on each GPU share.
-                    queue_key = self._get_batcher_key(
-                        None, gpu_share, None, self_obj, extra_args, extra_kwargs_key
-                    )
-                    queue_slot = self._queues.get(queue_key)
-                    new_queue_slot = queue_slot is None
-                    if queue_slot is None:
-                        queue_slot = _QueueSlot()
-                    batcher = self._create_batcher(
-                        async_ctx,
-                        queue_slot.queue,
-                        gpu_share,
-                        None,
-                        self_obj,
-                        extra_args,
-                        extra_kwargs,
-                    )
-                    # Counted only once the batcher exists, so a failure above
-                    # leaves no queue behind.
-                    if new_queue_slot:
-                        self._queues[queue_key] = queue_slot
-                    queue_slot.num_batchers += 1
-                    slot = _BatcherSlot(batcher, queue_key)
-                self._batchers[batcher_key] = slot
+                    # The batchers of every environment share this queue, so
+                    # `max_in_flight` bounds the function's batches wherever
+                    # its calls come from, on each GPU share.
+                    queue = core.BatchQueue()
+                batcher = self._create_batcher(
+                    async_ctx,
+                    queue,
+                    gpu_share,
+                    runner,
+                    self_obj,
+                    extra_args,
+                    extra_kwargs,
+                )
+                # Stored only once the batcher exists, so a failure above
+                # leaves nothing behind.
+                if group is None:
+                    group = self._batchers[group_key] = _BatcherGroup(queue)
+                slot = group.by_env[env_id] = _BatcherSlot(batcher)
             slot.in_flight += 1
-            return batcher_key, slot.batcher
+            return (group_key, env_id), slot.batcher
 
-    def _release_batcher(self, batcher_key: object) -> None:
+    def _release_batcher(self, batcher_key: tuple[object, int | None]) -> None:
         """Mark one in-flight call done; drop the batcher once it goes idle,
-        and its shared queue once no batcher uses it."""
+        and its group once it holds no batcher."""
+        group_key, env_id = batcher_key
         with self._batchers_lock:
-            slot = self._batchers[batcher_key]
+            group = self._batchers[group_key]
+            slot = group.by_env[env_id]
             slot.in_flight -= 1
             if slot.in_flight == 0:
-                del self._batchers[batcher_key]
-                if slot.queue_key is not None:
-                    queue_slot = self._queues[slot.queue_key]
-                    queue_slot.num_batchers -= 1
-                    if queue_slot.num_batchers == 0:
-                        del self._queues[slot.queue_key]
+                del group.by_env[env_id]
+                if not group.by_env:
+                    del self._batchers[group_key]
 
     def _resolve_rate_limiter(self, self_obj: Any) -> core.RateLimiter | None:
         """The limiter this batcher's batches take a token from: the one given
