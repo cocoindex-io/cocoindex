@@ -40,8 +40,8 @@ class RetryWithSmallerBatch(Exception):
 
     # Set only when the signal is restored from a pickle round-trip (e.g.
     # crossing a subprocess-runner boundary). Plain exception pickling drops
-    # ``__cause__`` — and ``concurrent.futures`` then overwrites it with its
-    # remote-traceback marker on the parent side — so the cause travels in
+    # ``__cause__`` — and the subprocess runner then overwrites it with the
+    # worker's traceback on the parent side — so the cause travels in
     # regular state instead, where nothing touches it.
     _restored_cause: BaseException | None = None
 
@@ -87,8 +87,8 @@ def split_cause(e: RetryWithSmallerBatch) -> BaseException:
     """The per-item error a leaf-level ``RetryWithSmallerBatch`` stands for.
 
     ``_restored_cause`` is checked first: after a subprocess round-trip it
-    holds the true cause, while ``__cause__`` holds the executor's
-    remote-traceback marker (see ``RetryWithSmallerBatch.__reduce__``).
+    holds the true cause, while ``__cause__`` holds the worker's traceback
+    (see ``RetryWithSmallerBatch.__reduce__``).
     """
     return e._restored_cause or e.__cause__ or e.__context__ or e
 
