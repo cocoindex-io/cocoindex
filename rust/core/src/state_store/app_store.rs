@@ -331,20 +331,26 @@ impl AppStore {
     /// Standalone existence-chain upsert. Writes the leaf
     /// `__cex(parent_of_leaf, leaf_key, Component)` row; missing
     /// ancestor `Directory` rows are filled in by
-    /// [`Self::ensure_path_node_type`]'s recursion, which stops as
-    /// soon as it finds an existing row.
+    /// [`Self::ensure_path_node_type`]'s recursion, which stops at the
+    /// first existing row or at `known_parent_path`.
     ///
     /// Routed through the single-writer batcher (see
     /// [`Self::cleanup_tombstone_standalone`] for the rationale).
-    pub async fn ensure_existence_chain_standalone(&self, path: &StablePath) -> Result<()> {
+    pub async fn ensure_existence_chain(
+        &self,
+        path: &StablePath,
+        known_parent_path: &StablePath,
+    ) -> Result<()> {
         let Some((_, _)) = path.as_ref().split_parent() else {
             return Ok(());
         };
         let app_store = self.clone();
         let path = path.clone();
+        let known_parent_path = known_parent_path.clone();
         self.run_txn(move |wtxn| {
             let app_store = app_store.clone();
             let path = path.clone();
+            let known_parent_path = known_parent_path.clone();
             Box::pin(async move {
                 let Some((parent, key)) = path.as_ref().split_parent() else {
                     return Ok(());
@@ -356,6 +362,7 @@ impl AppStore {
                         parent_owned.as_ref(),
                         key,
                         StablePathNodeType::Component,
+                        &known_parent_path,
                     )
                     .await
             })
@@ -810,7 +817,11 @@ impl AppStore {
     }
 
     /// Ensures `parent_path/key` is recorded with `target_node_type`.
-    /// Recurses up the ancestor chain creating directory entries as needed.
+    /// Recurses up the ancestor chain creating directory entries as needed,
+    /// up to `known_parent_path`: the caller's parent component, whose own
+    /// entry is already in place. Its entry is never written here, so a
+    /// child mounted while the parent is being deleted can't write the
+    /// parent back as a directory.
     ///
     /// Promotion rule:
     /// - missing → write `target_node_type`
@@ -822,6 +833,7 @@ impl AppStore {
         parent_path: StablePathRef<'_>,
         key: &StableKey,
         target_node_type: StablePathNodeType,
+        known_parent_path: &StablePath,
     ) -> Result<()> {
         let parent_owned: StablePath = parent_path.into();
         let existing = self
@@ -845,6 +857,7 @@ impl AppStore {
             }
         }
         if existing_node_type.is_none()
+            && parent_owned != *known_parent_path
             && let Some((parent, key)) = parent_path.split_parent()
         {
             return Box::pin(self.ensure_path_node_type(
@@ -852,6 +865,7 @@ impl AppStore {
                 parent,
                 key,
                 StablePathNodeType::Directory,
+                known_parent_path,
             ))
             .await;
         }
@@ -1014,18 +1028,6 @@ impl AppStore {
     ) -> Result<()> {
         self.finalize_memoization_standalone(component_path, encoded)
             .await
-    }
-
-    /// Standalone existence-chain upsert. `_known_parent_path` is
-    /// unused on LMDB — `ensure_path_node_type`'s recursion already
-    /// short-circuits at the first existing row — but kept for
-    /// signature parity with how engine code calls this.
-    pub async fn ensure_existence_chain(
-        &self,
-        path: &StablePath,
-        _known_parent_path: &StablePath,
-    ) -> Result<()> {
-        self.ensure_existence_chain_standalone(path).await
     }
 
     /// Spawn a background task that streams every `(StablePath,

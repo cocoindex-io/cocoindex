@@ -13,6 +13,7 @@ use crate::engine::context::{
 use crate::engine::context::{
     FnCallContext, FnCallMemoEntry, FnMemoCache, UserStateCache, decode_stored_entry,
 };
+use crate::engine::live_component::stop_deleted_live_component;
 use crate::engine::logic_registry;
 use crate::engine::profile::{EngineProfile, Persist};
 use crate::engine::target_state::{
@@ -2055,6 +2056,13 @@ pub(crate) async fn submit<Prof: EngineProfile>(
     // write a stage marker.
     let mut demote_component_only = false;
     if comp_mode == ComponentProcessingMode::Delete {
+        // Taken before the existence check: an incarnation that a re-mount
+        // installs after the check is not the deleted component's. No mount
+        // that is ordered with this delete (a parent's build or commit, or
+        // `mount_inner_live` under the parent's `update_full_lock`) installs
+        // one there; the check in `stop_deleted_live_component` is for one
+        // already past its own cancellation check when this delete starts.
+        let live_state = comp_ctx.component().live_state();
         app_store.delete_component_memo(&stable_path).await?;
         if let Some((parent_path, key)) = stable_path.as_ref().split_parent() {
             match app_store.read_path_node_type(parent_path, key).await? {
@@ -2070,6 +2078,18 @@ pub(crate) async fn submit<Prof: EngineProfile>(
                 }
                 None => {}
             }
+        }
+        // A deleted live component stops: its `process_live` would otherwise
+        // keep running cycles that declare the target states deleted here.
+        // Its subpath ops that hold an in-flight token finish before this
+        // delete's child sweep, and the others, queued or waiting for a token,
+        // are dropped, unless the drain times out. A preview's
+        // delete, which persists nothing, leaves it running: the component is
+        // the one the app's live update runs.
+        if let Some(live_state) = live_state
+            && app_store.write_scope() == WriteScope::Persisted
+        {
+            stop_deleted_live_component(comp_ctx.component(), &live_state).await;
         }
     }
     let child_existence = if demote_component_only {
@@ -2525,7 +2545,7 @@ pub(crate) async fn cleanup_tombstone<Prof: EngineProfile>(
 
 /// Eager existence upsert at the start of Build. Writes the component's own
 /// `ChildExistence(self)` row into its parent and recursively ensures every
-/// ancestor existence bit up to the root, in its own write transaction
+/// ancestor existence bit up to its parent component, in its own write transaction
 /// (separate from submit/commit). Called once per Build invocation before
 /// the user processor runs.
 ///
@@ -2546,9 +2566,11 @@ pub(crate) async fn eager_existence_upsert<Prof: EngineProfile>(
     }
     // The in-process parent has already had its own `ensure_existence_chain`
     // called before this child was mounted (per-component mount ordering),
-    // so its `__cex` chain is in place and we can skip ancestor rows
-    // for any prefix of the parent's path. The root app component has
-    // no parent — treat its empty stable_path as the known parent.
+    // so its `__cex` chain is in place and the walk stops there. Stopping
+    // there also matters: if a delete has just removed the parent's row, a
+    // child mounted by a cycle already past its check must not write the
+    // parent back. The root app component has no parent — treat its empty
+    // stable_path as the known parent.
     let known_parent_path = comp_ctx
         .component()
         .parent()
@@ -2558,6 +2580,27 @@ pub(crate) async fn eager_existence_upsert<Prof: EngineProfile>(
         .app_store()
         .ensure_existence_chain(path, &known_parent_path)
         .await
+}
+
+/// Whether a live component's cycle may run, checked in place of
+/// [`eager_existence_upsert`]: its existence entry, written when it was
+/// mounted, still marks a component. A delete removes the entry (or keeps it as
+/// a directory) before its own run, which waits for the cycle's permit, so a
+/// cycle that finds it gone stops instead of writing it back, and one that
+/// still finds it commits before the delete runs.
+pub(crate) async fn live_cycle_component_is_mounted<Prof: EngineProfile>(
+    comp_ctx: &ComponentProcessorContext<Prof>,
+) -> Result<bool> {
+    let Some((parent_path, key)) = comp_ctx.stable_path().as_ref().split_parent() else {
+        return Ok(true);
+    };
+    Ok(matches!(
+        comp_ctx
+            .app_store()
+            .read_path_node_type(parent_path, key)
+            .await?,
+        Some(db_schema::StablePathNodeType::Component)
+    ))
 }
 
 /// Walk every entry in the function-memo cache and produce the set of
