@@ -601,3 +601,50 @@ async def test_a_late_release_goes_back_to_the_pool_it_came_from(
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(new_pool.acquire(1.0), 0.5)
     new_pool.release(held, 1.0)
+
+
+@coco.fn.as_async(runner=_FN_RUNNER)
+def _nested_inner(x: int) -> tuple[int, int]:
+    return x * 2, os.getpid()
+
+
+@coco.fn.as_async(runner=_FN_RUNNER)
+async def _nested_outer(x: int) -> tuple[int, bool]:
+    result, pid = await _nested_inner(x)
+    return result + 1, pid == os.getpid()
+
+
+@pytest.mark.asyncio
+async def test_gpu_fn_called_inside_one_runs_in_its_callers_worker() -> None:
+    """A GPU function called inside one running in a worker runs in that
+    worker, on the share its caller holds."""
+    configure_gpu_pool(1)
+    result = await asyncio.wait_for(_nested_outer(20), _WAIT_TIMEOUT)
+    assert result == (41, True)
+
+
+@coco.fn.as_async(runner=_FN_RUNNER)
+def _nested_hold(started: str, release: str) -> str:
+    return _hold_until(started, release)
+
+
+@coco.fn.as_async(runner=_FN_RUNNER)
+async def _outer_gives_up_on_nested(started: str, release: str) -> str:
+    try:
+        await asyncio.wait_for(_nested_hold(started, release), 0.5)
+    except TimeoutError:
+        pass
+    return "gave up"
+
+
+@pytest.mark.asyncio
+async def test_worker_keeps_the_gpu_while_a_call_inside_it_runs(tmp_path: Path) -> None:
+    """A sync body called inside a GPU function in a worker cannot be
+    interrupted, so the GPU goes back only once it finishes, even if its caller
+    stopped waiting for it and returned, as in-process."""
+    configure_gpu_pool(1)
+    started, release = tmp_path / "started", tmp_path / "release"
+    call = asyncio.create_task(_outer_gives_up_on_nested(str(started), str(release)))
+    await asyncio.to_thread(_wait_for_file, str(started))
+    await _assert_gpu_held_until(release)
+    assert await asyncio.wait_for(call, _WAIT_TIMEOUT) == "gave up"
