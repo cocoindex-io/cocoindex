@@ -11,6 +11,7 @@ __all__ = ["SentenceTransformerEmbedder"]
 import threading as _threading
 import typing as _typing
 from typing import Any as _Any
+from typing import NamedTuple as _NamedTuple
 
 import numpy as _np
 from numpy.typing import NDArray as _NDArray
@@ -50,6 +51,31 @@ def _empty_accelerator_cache() -> None:
         pass
 
 
+def _assigned_cuda_device() -> str | None:
+    """``"cuda:<id>"`` for the GPU the runner assigned the current call, or
+    ``None`` when there is none or it is not a CUDA device of this process.
+
+    A GPU function runs on ``cuda:{coco.current_gpu()}`` (see the Runner
+    docs), so calls given different GPUs use different cards. The pool falls
+    back to one GPU when it finds none, as on a CPU-only or Apple Silicon
+    machine; ``None`` then keeps SentenceTransformer's own choice.
+    """
+    gpu = coco.current_gpu()
+    if gpu is None:
+        return None
+    import torch
+
+    if not torch.cuda.is_available() or gpu >= torch.cuda.device_count():
+        return None
+    return f"cuda:{gpu}"
+
+
+class _LoadedModel(_NamedTuple):
+    model: SentenceTransformer
+    # Held around `encode`: calls given the same device share this model.
+    encode_lock: _threading.Lock
+
+
 class SentenceTransformerEmbedder(_schema.VectorSchemaProvider):
     """Wrapper for SentenceTransformer models that implements VectorSchemaProvider.
 
@@ -59,8 +85,10 @@ class SentenceTransformerEmbedder(_schema.VectorSchemaProvider):
     Args:
         model_name_or_path: Name of a pre-trained model from HuggingFace or path
             to a local model directory.
-        device: Device to load the model on (e.g., ``"cuda"``, ``"cpu"``).
-            Defaults to ``None`` to let SentenceTransformer auto-detect.
+        device: Device to load the model on (e.g., ``"cuda:1"``, ``"cpu"``).
+            Defaults to ``None``: each batch runs on the CUDA GPU the GPU runner
+            assigned it, with one copy of the model per GPU in use, and
+            SentenceTransformer picks the device when there is no such GPU.
         trust_remote_code: Whether to allow loading models with custom code
             from the HuggingFace Hub (e.g., Jina models with custom pooling).
 
@@ -88,7 +116,12 @@ class SentenceTransformerEmbedder(_schema.VectorSchemaProvider):
         self._model_name_or_path = model_name_or_path
         self._device = device
         self._trust_remote_code = trust_remote_code
-        self._model: SentenceTransformer | None = None
+        self._init_models()
+
+    def _init_models(self) -> None:
+        # One model per device it was loaded on, keyed by the `device` passed
+        # to SentenceTransformer (None: its own default).
+        self._models: dict[str | None, _LoadedModel] = {}
         self._lock = _threading.Lock()
 
     def __getstate__(self) -> dict[str, _Any]:
@@ -102,22 +135,32 @@ class SentenceTransformerEmbedder(_schema.VectorSchemaProvider):
         self._model_name_or_path = state["model_name_or_path"]
         self._device = state["device"]
         self._trust_remote_code = state["trust_remote_code"]
-        self._model = None
-        self._lock = _threading.Lock()
+        self._init_models()
 
-    def _get_model(self) -> SentenceTransformer:
-        """Lazy-load the model (thread-safe)."""
-        if self._model is None:
+    def _loaded_model(self) -> _LoadedModel:
+        """The model for this call's device, loaded on first use (thread-safe).
+
+        Without an explicit ``device``, a call the GPU runner assigned a CUDA
+        GPU gets a model on that GPU, so batches given different GPUs run on
+        different cards instead of all on ``cuda:0``.
+        """
+        device = self._device if self._device is not None else _assigned_cuda_device()
+        loaded = self._models.get(device)
+        if loaded is None:
             with self._lock:
-                if self._model is None:
+                loaded = self._models.get(device)
+                if loaded is None:
                     from sentence_transformers import SentenceTransformer
 
-                    self._model = SentenceTransformer(
+                    model = SentenceTransformer(
                         self._model_name_or_path,
-                        device=self._device,
+                        device=device,
                         trust_remote_code=self._trust_remote_code,
                     )
-        return self._model
+                    loaded = self._models[device] = _LoadedModel(
+                        model, _threading.Lock()
+                    )
+        return loaded
 
     @coco.fn.as_async(batching=True, runner=coco.GPU, max_batch_size=64)
     def _embed(
@@ -141,15 +184,18 @@ class SentenceTransformerEmbedder(_schema.VectorSchemaProvider):
             Pass ``prompt_name`` and ``normalize_embeddings`` consistently across
             calls — mixing explicit values with defaults creates separate batchers.
         """
-        model = self._get_model()
+        loaded = self._loaded_model()
         try:
-            embeddings: _NDArray[_np.float32] = model.encode(
-                texts,
-                prompt_name=prompt_name,
-                convert_to_numpy=True,
-                normalize_embeddings=normalize_embeddings,
-                show_progress_bar=False,
-            )  # type: ignore[assignment]
+            # Batches given the same device share its model, and its tokenizer
+            # is not safe to drive from two threads at once.
+            with loaded.encode_lock:
+                embeddings: _NDArray[_np.float32] = loaded.model.encode(
+                    texts,
+                    prompt_name=prompt_name,
+                    convert_to_numpy=True,
+                    normalize_embeddings=normalize_embeddings,
+                    show_progress_bar=False,
+                )  # type: ignore[assignment]
         except Exception as e:
             # Out-of-memory scales with batch size × padded sequence length,
             # so smaller batches may fit where this one didn't: ask the
@@ -212,8 +258,7 @@ class SentenceTransformerEmbedder(_schema.VectorSchemaProvider):
         Raises:
             RuntimeError: If the model's embedding dimension cannot be determined.
         """
-        model = self._get_model()
-        dim = model.get_sentence_embedding_dimension()
+        dim = self._loaded_model().model.get_sentence_embedding_dimension()
         if dim is None:
             raise RuntimeError(
                 f"Embedding dimension is unknown for model {self._model_name_or_path}."
