@@ -365,8 +365,11 @@ class GPUShare:
         self._nested_runners = {}
 
     @property
-    def finished(self) -> bool:
-        return self._finished
+    def released(self) -> bool:
+        """Whether the share has gone back: its call has finished, and nothing
+        taken out of it or run on it is still running."""
+        with self._lock:
+            return self._finished and self._taken == 0
 
     def nested_runner(self, runner: GPURunner) -> _NestedGPURunner:
         """The runner for `runner`'s calls made on this share. One per runner,
@@ -380,7 +383,7 @@ class GPUShare:
 
     async def take(self, fraction: float) -> GPUShare | None:
         """A share of ``fraction`` of a GPU out of this one, once it has room;
-        ``None`` if this share's call has finished, so it no longer holds one."""
+        ``None`` if this share has gone back, so it no longer holds one."""
         with self._lock:
             if self._nested_pool is None:
                 self._nested_pool = core.GPUPool(num_gpus=1)
@@ -403,10 +406,11 @@ class GPUShare:
         return GPUShare(self.gpu_ids, fraction, release)
 
     def hold(self) -> bool:
-        """Keep this share from going back until `give_back`; ``False`` if its
-        call has already finished, so it no longer holds one."""
+        """Keep this share from going back until `give_back`; ``False`` if it
+        has already gone back. A share whose call has finished is still usable
+        while anything holds it, such as a batched body its call started."""
         with self._lock:
-            if self._finished:
+            if self._finished and self._taken == 0:
                 return False
             self._taken += 1
             return True
@@ -455,9 +459,9 @@ def current_gpu_fraction() -> float | None:
 
 
 def held_share() -> GPUShare | None:
-    """The GPU share the current call holds, if its call is still running."""
+    """The GPU share the current call holds, if it is still held."""
     share = _current_share.get()
-    return share if share is not None and not share.finished else None
+    return share if share is not None and not share.released else None
 
 
 def runner_for_current_call(runner: Runner) -> Runner:
@@ -718,11 +722,11 @@ class _NestedGPURunner(Runner):
         self._runner = runner
         self._fraction = min(runner._fraction, share.fraction)
 
-    # In both methods, `take` returns None once the caller's call has finished
-    # since this call was made: a batch on its share that runs after the caller
-    # returned or was cancelled, or a call from a task the caller started that
-    # runs on after it.
-    # The call then takes a share from the pool, as a call made outside would.
+    # In both methods, `take` returns None once the caller's share has gone back
+    # since this call was made: its call has finished and nothing held it, as
+    # for a batch queued on the share that starts after the batch ahead of it
+    # gave the share back. The call then takes a share from the pool, as a call
+    # made outside would.
 
     async def run(
         self, fn: Callable[P, Coroutine[Any, Any, R]], *args: P.args, **kwargs: P.kwargs

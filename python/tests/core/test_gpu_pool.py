@@ -725,6 +725,60 @@ async def test_batched_fn_bounds_in_flight_batches_for_each_gpu_call() -> None:
 
 
 @pytest.mark.asyncio
+async def test_batched_body_that_outlives_its_gpu_caller_runs_gpu_fns_on_its_share() -> (
+    None
+):
+    """A caller that stops waiting for a batch without cancelling it, as when a
+    sibling in `asyncio.gather` raises, finishes first; the body still holds its
+    share, and a GPU function it calls runs on that share."""
+    configure_gpu_pool(1)
+    started, go_on = asyncio.Event(), asyncio.Event()
+    fractions: list[float | None] = []
+
+    @coco.fn.as_async(runner=coco.GPU)
+    async def encode(x: int) -> int:
+        fractions.append(current_gpu_fraction())
+        return x * 2
+
+    results: list[list[int]] = []
+
+    @coco.fn.as_async(batching=True)
+    async def embed_chunks(xs: list[int]) -> list[int]:
+        started.set()
+        await go_on.wait()
+        out = [await encode(x) for x in xs]
+        results.append(out)
+        return out
+
+    async def fails() -> int:
+        await started.wait()
+        raise ValueError("boom")
+
+    @coco.fn.as_async(runner=coco.GPU)
+    async def gpu_step(x: int) -> list[Any]:
+        return list(await asyncio.gather(embed_chunks(x), fails()))
+
+    with pytest.raises(ValueError, match="boom"):
+        await asyncio.wait_for(gpu_step(10), _LEAK_TIMEOUT_SECS)
+    go_on.set()
+
+    async def body_done() -> None:
+        while not results:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(body_done(), _LEAK_TIMEOUT_SECS)
+    assert results == [[20]]
+    assert fractions == [1.0]
+    # The share went back once the body finished.
+    assert (
+        await asyncio.wait_for(
+            GPURunner(1.0).run_sync_fn(lambda: "admitted"), _LEAK_TIMEOUT_SECS
+        )
+        == "admitted"
+    )
+
+
+@pytest.mark.asyncio
 async def test_cancelled_gpu_fn_keeps_its_gpu_while_a_batched_body_it_called_runs() -> (
     None
 ):
