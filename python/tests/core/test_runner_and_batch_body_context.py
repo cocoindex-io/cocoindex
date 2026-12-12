@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 import cocoindex as coco
+from cocoindex.resources.id import generate_id
 
 from tests import common
 from tests.common.environment import get_env_db_path
@@ -46,18 +47,24 @@ async def _wait_until(condition: Callable[[], bool], timeout: float = 10.0) -> N
 # A batched body
 # ============================================================================
 
-_entered: list[int] = []
 _batches: list[list[int]] = []
 _running = 0
 _max_running = 0
 
 
-async def _hold_first_batch(num_calls: int) -> None:
-    """Hold the first batch until all `num_calls` calls have come in, so the
-    others queue behind it."""
+def _queued_calls(fn: Any) -> int:
+    """How many calls to `fn` have reached its batchers."""
+    with fn._batchers_lock:
+        return sum(slot.in_flight for slot in fn._batchers.values())
+
+
+async def _hold_first_batch(fn: Any, num_calls: int) -> None:
+    """Hold the first batch until all `num_calls` calls have reached the
+    batchers, so the others queue behind it."""
     if len(_batches) == 1:
-        await _wait_until(lambda: len(_entered) == num_calls)
-        await asyncio.sleep(0.2)
+        await _wait_until(lambda: _queued_calls(fn) == num_calls)
+        # A call is counted just before it is handed to the queue.
+        await asyncio.sleep(0.05)
 
 
 @coco.fn.as_async(batching=True)
@@ -67,7 +74,7 @@ async def _read_context(xs: list[int]) -> list[str]:
     _running += 1
     _max_running = max(_max_running, _running)
     try:
-        await _hold_first_batch(6)
+        await _hold_first_batch(_read_context, 6)
         value = coco.use_context(_CTX_KEY)
         return [f"{value}:{x}" for x in xs]
     finally:
@@ -79,14 +86,12 @@ def test_batches_never_mix_environments_and_share_their_queue() -> None:
     context values of its own calls' environment. Their batches still run one
     at a time, as calls from one environment do."""
     global _max_running
-    _entered.clear()
     _batches.clear()
     _max_running = 0
     results: dict[int, str] = {}
 
     @coco.fn
     async def call(x: int) -> None:
-        _entered.append(x)
         results[x] = await _read_context(x)
 
     def make_app(value: str, xs: tuple[int, ...]) -> coco.App[[], None]:
@@ -131,7 +136,7 @@ def _memo_helper(x: int) -> int:
 @coco.fn.as_async(batching=True)
 async def _cancels_a_caller(xs: list[int]) -> list[int]:
     _batches.append(sorted(xs))
-    await _hold_first_batch(3)
+    await _hold_first_batch(_cancels_a_caller, 3)
     if xs == [1, 2]:
         # The caller of 1 gives up while the body serves it, and its component
         # finishes before the body does.
@@ -149,7 +154,6 @@ def test_batch_body_survives_a_caller_that_gives_up() -> None:
 
     @coco.fn
     async def call(x: int) -> None:
-        _entered.append(x)
         _tasks[x] = asyncio.create_task(_cancels_a_caller(x))
         try:
             outcomes[x] = await _tasks[x]
@@ -168,7 +172,6 @@ def test_batch_body_survives_a_caller_that_gives_up() -> None:
     app = coco.App(
         coco.AppConfig(name=name, environment=_create_env(name, "v")), app_main
     )
-    _entered.clear()
     _batches.clear()
     _memo_runs.clear()
     app.update_blocking()
@@ -176,7 +179,6 @@ def test_batch_body_survives_a_caller_that_gives_up() -> None:
     assert outcomes == {0: 0, 1: "gave up", 2: 20}
 
     # Not memoized inside the body: it runs again.
-    _entered.clear()
     _batches.clear()
     app.update_blocking()
     assert sorted(_memo_runs) == [0, 0, 1, 1, 2, 2]
@@ -206,12 +208,31 @@ async def _mounts(xs: list[int]) -> list[int]:
     return xs
 
 
+@coco.fn.as_async(batching=True)
+async def _generates_ids(xs: list[int]) -> list[int]:
+    return [await generate_id(x) for x in xs]
+
+
+@coco.fn
+def _declare(x: int) -> None:
+    coco.declare_target_state(GlobalDictTarget.target_state(str(x), x))
+
+
+@coco.fn.as_async(batching=True)
+async def _declares_through_a_helper(xs: list[int]) -> list[int]:
+    for x in xs:
+        _declare(x)
+    return xs
+
+
 @pytest.mark.parametrize(
     "fn",
     [
         pytest.param(_declares_target_state, id="target_state"),
         pytest.param(_uses_state, id="state"),
         pytest.param(_mounts, id="mount"),
+        pytest.param(_generates_ids, id="generate_id"),
+        pytest.param(_declares_through_a_helper, id="through_a_helper"),
     ],
 )
 def test_batch_body_cannot_act_on_a_component(
@@ -266,7 +287,7 @@ def _runner_reads_context(x: int) -> str:
 @coco.fn.as_async(memo=True, batching=True)
 async def _batched_reads_context(xs: list[int]) -> list[str]:
     _batches.append(sorted(xs))
-    await _hold_first_batch(3)
+    await _hold_first_batch(_batched_reads_context, 3)
     value = coco.use_context(_CTX_KEY)
     return [f"{value}:{x}" for x in xs]
 
@@ -288,7 +309,6 @@ def test_body_reads_context_and_detects_its_change(
 
     @coco.fn
     async def call(x: int) -> None:
-        _entered.append(x)
         results[x] = await fn(x)
 
     @coco.fn
@@ -297,7 +317,6 @@ def test_body_reads_context_and_detects_its_change(
             await coco.mount(coco.component_subpath(str(x)), call, x)
 
     def update(value: str) -> None:
-        _entered.clear()
         _batches.clear()
         _runner_runs.clear()
         results.clear()

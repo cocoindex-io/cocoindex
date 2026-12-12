@@ -1500,22 +1500,30 @@ def test_fn_hit_still_reports_transitive_logic_deps_to_rebuilt_caller(
 # ============================================================================
 
 _BODY_XS = (1, 2, 3)
-_body_entered: list[int] = []
 _body_runs: list[str] = []
 _body_batch_sizes: list[int] = []
 _body_results: dict[int, Any] = {}
+# The batched function the callers call, set by `_body_call`.
+_body_fn: Any = None
+
+
+def _queued_calls(fn: Any) -> int:
+    """How many calls to `fn` have reached its batchers."""
+    with fn._batchers_lock:
+        return sum(slot.in_flight for slot in fn._batchers.values())
 
 
 def _hold_first_batch_sync() -> None:
-    """Hold the first batch until every caller has called in, so the others
-    queue behind it and share the next batch."""
+    """Hold the first batch until every caller's call has reached the batcher,
+    so the others queue behind it and share the next batch."""
     if len(_body_batch_sizes) > 1:
         return
     deadline = time.monotonic() + 10
-    while len(_body_entered) < len(_BODY_XS):
+    while _queued_calls(_body_fn) < len(_BODY_XS):
         assert time.monotonic() < deadline, "not every caller called in"
         time.sleep(0.005)
-    time.sleep(0.2)
+    # A call is counted just before it is handed to the queue.
+    time.sleep(0.05)
 
 
 async def _hold_first_batch() -> None:
@@ -1524,10 +1532,10 @@ async def _hold_first_batch() -> None:
     if len(_body_batch_sizes) > 1:
         return
     deadline = time.monotonic() + 10
-    while len(_body_entered) < len(_BODY_XS):
+    while _queued_calls(_body_fn) < len(_BODY_XS):
         assert time.monotonic() < deadline, "not every caller called in"
         await asyncio.sleep(0.005)
-    await asyncio.sleep(0.2)
+    await asyncio.sleep(0.05)
 
 
 @coco.fn
@@ -1569,7 +1577,8 @@ def _body_batched_gpu(xs: list[int]) -> list[int]:
 
 @coco.fn
 async def _body_call(fn: Any, x: int) -> None:
-    _body_entered.append(x)
+    global _body_fn
+    _body_fn = fn
     _body_results[x] = await fn(x)
 
 
@@ -1586,7 +1595,6 @@ def _body_app(name: str, fn: Any, env: coco.Environment) -> coco.App[[], None]:
 
 
 def _clear_body_records() -> None:
-    _body_entered.clear()
     _body_runs.clear()
     _body_batch_sizes.clear()
     _body_results.clear()

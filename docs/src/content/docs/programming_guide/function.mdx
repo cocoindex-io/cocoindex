@@ -1063,7 +1063,7 @@ async def embed(texts: list[str]) -> list[list[float]]:
     return await client.embed(texts)
 ```
 
-The body acts on none of the calls' components: what acts on one, such as declaring target states, mounting components, `coco.use_state()` and generating ids, raises `RuntimeError` there. Do these in the caller, with the value the batched function returns. Record a [data dependency](#data-dependencies-datadep-and-use_data_dep) of one item there too: one recorded in the body is recorded for every call in the batch, so a change to it reruns them all.
+The body acts on none of the calls' components: what acts on one, such as declaring target states, mounting components, `coco.use_state()` and `generate_id()`, raises `RuntimeError` there, also in a function the body calls. `generate_uuid()` does not raise, but without its memo it returns a new UUID on every run. Do these in the caller, with the value the batched function returns. Record a [data dependency](#data-dependencies-datadep-and-use_data_dep) of one item there too: one recorded in the body is recorded for every call in the batch, so a change to it reruns them all.
 
 A batch holds calls from one environment only, so the body reads that environment's context values. Calls made outside any component batch only with each other, and `coco.use_context(...)` raises in their body.
 
