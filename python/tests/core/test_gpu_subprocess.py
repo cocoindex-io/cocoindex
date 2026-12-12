@@ -153,6 +153,38 @@ async def _aecho_kwargs(**kwargs: object) -> dict[str, object]:
     return kwargs
 
 
+class _NeedsTwoArgs(Exception):
+    """Pickles, but does not unpickle: pickling keeps only the one joined message, and
+    the constructor needs two arguments."""
+
+    def __init__(self, first: str, second: str) -> None:
+        super().__init__(f"{first} and {second}")
+
+
+class _HoldsALock(Exception):
+    """Does not pickle at all."""
+
+    def __init__(self) -> None:
+        super().__init__("holds a lock")
+        self.lock = threading.Lock()
+
+
+def _raise_needs_two_args() -> None:
+    raise _NeedsTwoArgs("left", "right")
+
+
+async def _araise_needs_two_args() -> None:
+    raise _NeedsTwoArgs("left", "right")
+
+
+def _raise_holds_a_lock() -> None:
+    raise _HoldsALock()
+
+
+def _raise_value_error() -> None:
+    raise ValueError("an ordinary failure")
+
+
 def _cuda_probe() -> tuple[int | None, int | None, int]:
     """Run a real CUDA kernel on the assigned device; report where it landed."""
     import torch
@@ -393,6 +425,54 @@ async def test_a_function_raising_broken_process_pool_keeps_its_worker() -> None
         await runner.run_sync_fn(_raise_broken_process_pool)
     assert (await runner.run_sync_fn(_probe))[2] == pid
     assert len(_runner_mod._workers[0]) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_exception_reaches_the_caller_with_the_workers_traceback() -> None:
+    configure_gpu_pool(1)
+    runner = GPURunner(fraction=1.0)
+    with pytest.raises(ValueError, match="an ordinary failure") as info:
+        await runner.run_sync_fn(_raise_value_error)
+    assert 'raise ValueError("an ordinary failure")' in str(info.value.__cause__)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["run_sync_fn", "run"])
+async def test_an_exception_that_does_not_unpickle_keeps_its_worker(
+    method: str,
+) -> None:
+    """It arrives as a `RuntimeError` that names it, and does not take down the worker.
+
+    The executor unpickles what a worker sends back on its own thread, and a failure
+    there would mark the worker broken, kill it, and fail the call with
+    `BrokenProcessPool` instead of the function's own error.
+    """
+    configure_gpu_pool(1)
+    runner = GPURunner(fraction=1.0)
+    _, _, pid = await runner.run_sync_fn(_probe)
+    call = (
+        runner.run_sync_fn(_raise_needs_two_args)
+        if method == "run_sync_fn"
+        else runner.run(_araise_needs_two_args)
+    )
+    with pytest.raises(RuntimeError, match="_NeedsTwoArgs: left and right") as info:
+        await asyncio.wait_for(call, _WAIT_TIMEOUT)
+    assert '_NeedsTwoArgs("left", "right")' in str(info.value.__cause__)
+    # The same worker takes the next call, and the GPU came back.
+    assert (await asyncio.wait_for(runner.run_sync_fn(_probe), _WAIT_TIMEOUT))[2] == pid
+    assert len(_runner_mod._workers[0]) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_exception_that_does_not_pickle_names_itself() -> None:
+    """The caller learns what the function raised, not only that pickling failed."""
+    configure_gpu_pool(1)
+    runner = GPURunner(fraction=1.0)
+    _, _, pid = await runner.run_sync_fn(_probe)
+    with pytest.raises(RuntimeError, match="_HoldsALock: holds a lock") as info:
+        await runner.run_sync_fn(_raise_holds_a_lock)
+    assert "raise _HoldsALock()" in str(info.value.__cause__)
+    assert (await runner.run_sync_fn(_probe))[2] == pid
 
 
 @pytest.mark.asyncio
