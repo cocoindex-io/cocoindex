@@ -1503,7 +1503,6 @@ async fn run_op<Prof: EngineProfile>(
     lender: &Lender,
     share: &LiveShare,
 ) -> Result<()> {
-    let _ = state; // kept for symmetry / future use
     let child = component.get_child(subpath.clone());
     match op {
         Op::Update {
@@ -1531,9 +1530,16 @@ async fn run_op<Prof: EngineProfile>(
                 app_store.clone(),
                 update_refusal.clone(),
             );
-            let inner_handle = child
-                .run_in_background(processor, context, on_error)
-                .await?;
+            // Stop waiting for an in-flight token once the incarnation is
+            // cancelled: a delete of this component drains this op while its
+            // parent's commit holds a token, so with no token free the op
+            // would wait for the commit and the commit for the drain. An op
+            // already admitted runs to its end.
+            let inner_handle = tokio::select! {
+                biased;
+                _ = state.cancellation_token.cancelled() => return Err(make_cancelled_error()),
+                handle = child.run_in_background(processor, context, on_error) => handle?,
+            };
             inner_handle.ready().await
         }
         Op::Delete { on_error } => {
@@ -1562,6 +1568,15 @@ async fn run_op<Prof: EngineProfile>(
                 app_store.clone(),
                 update_refusal.clone(),
             );
+            // Take the in-flight token here rather than in the delete's own
+            // task, so the wait for it ends when the incarnation is cancelled,
+            // as an update's does. The entry and its tombstone are already
+            // written, so the deleting parent's sweep deletes the subpath.
+            tokio::select! {
+                biased;
+                _ = state.cancellation_token.cancelled() => return Err(make_cancelled_error()),
+                admitted = context.admission().admit() => admitted?,
+            }
             let inner_handle = child.delete(context)?;
             inner_handle.ready().await
         }

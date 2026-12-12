@@ -2057,7 +2057,11 @@ pub(crate) async fn submit<Prof: EngineProfile>(
     let mut demote_component_only = false;
     if comp_mode == ComponentProcessingMode::Delete {
         // Taken before the existence check: an incarnation that a re-mount
-        // installs after the check is not the deleted component's.
+        // installs after the check is not the deleted component's. No mount
+        // that is ordered with this delete (a parent's build or commit, or
+        // `mount_inner_live` under the parent's `update_full_lock`) installs
+        // one there; the check in `stop_deleted_live_component` is for one
+        // already past its own cancellation check when this delete starts.
         let live_state = comp_ctx.component().live_state();
         app_store.delete_component_memo(&stable_path).await?;
         if let Some((parent_path, key)) = stable_path.as_ref().split_parent() {
@@ -2077,8 +2081,9 @@ pub(crate) async fn submit<Prof: EngineProfile>(
         }
         // A deleted live component stops: its `process_live` would otherwise
         // keep running cycles that declare the target states deleted here.
-        // Its running subpath ops finish before this delete's child sweep, and
-        // its queued ones are dropped, unless the drain times out. A preview's
+        // Its subpath ops that hold an in-flight token finish before this
+        // delete's child sweep, and the others, queued or waiting for a token,
+        // are dropped, unless the drain times out. A preview's
         // delete, which persists nothing, leaves it running: the component is
         // the one the app's live update runs.
         if let Some(live_state) = live_state
@@ -2540,7 +2545,7 @@ pub(crate) async fn cleanup_tombstone<Prof: EngineProfile>(
 
 /// Eager existence upsert at the start of Build. Writes the component's own
 /// `ChildExistence(self)` row into its parent and recursively ensures every
-/// ancestor existence bit up to the root, in its own write transaction
+/// ancestor existence bit up to its parent component, in its own write transaction
 /// (separate from submit/commit). Called once per Build invocation before
 /// the user processor runs.
 ///
@@ -2561,9 +2566,11 @@ pub(crate) async fn eager_existence_upsert<Prof: EngineProfile>(
     }
     // The in-process parent has already had its own `ensure_existence_chain`
     // called before this child was mounted (per-component mount ordering),
-    // so its `__cex` chain is in place and we can skip ancestor rows
-    // for any prefix of the parent's path. The root app component has
-    // no parent — treat its empty stable_path as the known parent.
+    // so its `__cex` chain is in place and the walk stops there. Stopping
+    // there also matters: if a delete has just removed the parent's row, a
+    // child mounted by a cycle already past its check must not write the
+    // parent back. The root app component has no parent — treat its empty
+    // stable_path as the known parent.
     let known_parent_path = comp_ctx
         .component()
         .parent()
