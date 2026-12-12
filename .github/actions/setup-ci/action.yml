@@ -120,7 +120,15 @@ runs:
         dest="${RUNNER_TEMP//\\//}/protoc"
         curl -fsSL --retry 5 -o "$dest.zip" \
           "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-$asset.zip"
-        unzip -q -o "$dest.zip" -d "$dest"
+        if [ "$RUNNER_OS" = Windows ]; then
+          # Git Bash has no unzip on the windows-2025 image since version
+          # 20261207.335, and its own tar is GNU tar, which can't read zip.
+          # The tar that ships with Windows is bsdtar, which can.
+          mkdir -p "$dest"
+          "$(cygpath -u "${SYSTEMROOT:-C:/Windows}")/System32/tar.exe" -xf "$dest.zip" -C "$dest"
+        else
+          unzip -q -o "$dest.zip" -d "$dest"
+        fi
         echo "$dest/bin" >> "$GITHUB_PATH"
         "$dest/bin/protoc" --version
 
