@@ -120,7 +120,16 @@ runs:
         dest="${RUNNER_TEMP//\\//}/protoc"
         curl -fsSL --retry 5 -o "$dest.zip" \
           "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-$asset.zip"
-        unzip -q -o "$dest.zip" -d "$dest"
+        if [ "$RUNNER_OS" = Windows ]; then
+          # The Windows images don't promise `unzip`: it came with Git for
+          # Windows and went away with windows-2025-vs2026 20261207.335.1
+          # (actions/runner-images#15504). Expand-Archive is part of
+          # PowerShell itself.
+          ZIP="$dest.zip" DEST="$dest" pwsh -NoProfile -NonInteractive -Command \
+            'Expand-Archive -Force -LiteralPath $env:ZIP -DestinationPath $env:DEST'
+        else
+          unzip -q -o "$dest.zip" -d "$dest"
+        fi
         echo "$dest/bin" >> "$GITHUB_PATH"
         "$dest/bin/protoc" --version
 
