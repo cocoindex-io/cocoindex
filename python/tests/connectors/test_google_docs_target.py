@@ -423,6 +423,8 @@ class FakeGoogle:
     disabled_api: str | None = None  # "docs" refuses every Docs call as not enabled
     grant_scope: str = ""
     empty_first_drive_page: bool = False
+    # Ids of the files a person moved into a shared drive.
+    shared_drive_files: set[str] = field(default_factory=set)
 
     def issue(self) -> str:
         self.issued += 1
@@ -540,6 +542,11 @@ class FakeGoogle:
                 q.split("value='")[1].split("'")[0],
             )
             assert "trashed = false" in q
+            # Drive leaves shared drive files out of a list unless it asks for them.
+            all_drives = (
+                query.get("includeItemsFromAllDrives") == "true"
+                and query.get("supportsAllDrives") == "true"
+            )
             found = [
                 {
                     "id": f["id"],
@@ -547,11 +554,18 @@ class FakeGoogle:
                     "appProperties": dict(f["appProperties"]),
                 }
                 for f in self.files.values()
-                if f["appProperties"].get(key) == value and not f["trashed"]
+                if f["appProperties"].get(key) == value
+                and not f["trashed"]
+                and (all_drives or f["id"] not in self.shared_drive_files)
             ]
             return 200, {"files": found}
         file_id = path.removeprefix("/drive/v3/files/")
-        if method == "PATCH" and file_id in self.files:
+        # A file in a shared drive is not found unless the caller supports them.
+        hidden = (
+            file_id in self.shared_drive_files
+            and query.get("supportsAllDrives") != "true"
+        )
+        if method == "PATCH" and file_id in self.files and not hidden:
             # Drive merges appProperties key by key; the doc's revision is
             # untouched, as metadata is not content.
             payload = dict(payload)
@@ -1047,6 +1061,19 @@ def test_a_renamed_doc_keeps_being_written_and_a_trashed_one_is_replaced(
     new_doc = setup.google.only_doc()
     assert new_doc.doc_id != doc_id
     assert len(new_doc.lines()) == 10
+
+
+def test_a_doc_moved_to_a_shared_drive_is_still_the_targets(setup: Setup) -> None:
+    app = setup.app("shared_drive")
+    setup.run(app, BRIEF)
+    (doc_id,) = setup.google.files
+    setup.google.shared_drive_files.add(doc_id)
+
+    setup.run(app, BRIEF.replace("Ship the", "Ship the new"))
+    assert list(setup.google.files) == [doc_id]
+    assert "Ship the new connector in 1.3." in [
+        t for _, _, t in setup.google.docs[doc_id].lines()
+    ]
 
 
 # --- the account ------------------------------------------------------------------------
