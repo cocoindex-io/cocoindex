@@ -8,6 +8,7 @@ from pathlib import PurePath
 from typing import AsyncIterator
 
 import pytest
+from azure.core.exceptions import HttpResponseError
 
 from cocoindex.connectors import azure_blob
 from cocoindex.resources.file import PatternFilePathMatcher
@@ -51,9 +52,13 @@ class _FakeBlobClient:
     async def download_blob(
         self, *, offset: int | None = None, length: int | None = None
     ) -> _FakeDownloader:
-        return _FakeDownloader(
-            self._container.data_for(self._blob_name), offset, length
-        )
+        data = self._container.data_for(self._blob_name)
+        if offset is not None and not data:
+            # The service rejects any range on a zero-byte blob.
+            error = HttpResponseError(message="InvalidRange")
+            error.status_code = 416
+            raise error
+        return _FakeDownloader(data, offset, length)
 
 
 class _FakeContainerClient:
@@ -282,6 +287,30 @@ class TestRead:
     ) -> None:
         data = await azure_blob.read(container_client, "file1.txt", size=0)
         assert data == b""
+
+    @pytest.mark.parametrize("size", [-1, 2])
+    async def test_read_empty_blob(self, size: int) -> None:
+        container_client = _FakeContainerClient({"empty.bin": b""})
+        f = await azure_blob.get_blob(container_client, "empty.bin")
+
+        assert await f.read(size) == b""
+        assert await azure_blob.read(container_client, "empty.bin", size) == b""
+
+    async def test_sized_read_keeps_other_errors(
+        self,
+        container_client: _FakeContainerClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async def forbidden(*args: object, **kwargs: object) -> None:
+            error = HttpResponseError(message="AuthorizationFailure")
+            error.status_code = 403
+            raise error
+
+        monkeypatch.setattr(_FakeBlobClient, "download_blob", forbidden)
+
+        with pytest.raises(HttpResponseError) as exc_info:
+            await azure_blob.read(container_client, "file1.txt", size=2)
+        assert exc_info.value.status_code == 403
 
 
 @pytest.mark.asyncio
