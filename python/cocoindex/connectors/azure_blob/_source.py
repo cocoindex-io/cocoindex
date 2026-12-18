@@ -17,6 +17,16 @@ from pathlib import PurePath
 from typing import Protocol, cast
 from urllib.parse import urlparse
 
+from cocoindex._internal.extras import install_hint
+
+try:
+    from azure.core.exceptions import HttpResponseError
+except ImportError as e:
+    raise ImportError(
+        "azure-storage-blob is required to use the Azure Blob source connector. "
+        + install_hint("azure_blob")
+    ) from e
+
 from cocoindex.connectorkits._object_store import (
     ObjectStoreFilePath,
     folder_prefix,
@@ -208,9 +218,24 @@ class AzureBlobFile(file.FileLike[str]):
         blob_client = _get_blob_client(
             self._container_client, self._file_path.blob_name
         )
-        length = None if size < 0 else size
-        downloader = await blob_client.download_blob(offset=0, length=length)
-        return bytes(await downloader.readall())
+        return await _download(blob_client, size)
+
+
+async def _download(blob_client: _BlobClient, size: int) -> bytes:
+    """Download a blob, or its first ``size`` bytes if ``size`` is not negative."""
+    if size < 0:
+        # With no range requested, the SDK reads a zero-byte blob as empty.
+        downloader = await blob_client.download_blob()
+    else:
+        try:
+            downloader = await blob_client.download_blob(offset=0, length=size)
+        except HttpResponseError as e:
+            if e.status_code == 416:
+                # A range read of a zero-byte blob is not satisfiable; its
+                # first bytes are no bytes.
+                return b""
+            raise
+    return bytes(await downloader.readall())
 
 
 async def get_blob(container_client: _ContainerClient, blob_name: str) -> AzureBlobFile:
@@ -239,9 +264,7 @@ async def read(
         return b""
 
     blob_client = _get_blob_client(container_client, blob_name)
-    length = None if size < 0 else size
-    downloader = await blob_client.download_blob(offset=0, length=length)
-    return bytes(await downloader.readall())
+    return await _download(blob_client, size)
 
 
 class AzureBlobWalker:
