@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 import struct
@@ -208,6 +209,40 @@ async def declare_table_and_rows() -> None:
 # =============================================================================
 # Non-vector test cases
 # =============================================================================
+
+
+def test_cancelled_transaction_rolls_back_before_reuse(
+    sqlite_db: tuple[sqlite.ManagedConnection, Path],
+) -> None:
+    db, _ = sqlite_db
+    with db.transaction() as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    with pytest.raises(asyncio.CancelledError):
+        with db.transaction() as conn:
+            conn.execute("INSERT INTO items VALUES (1)")
+            raise asyncio.CancelledError
+
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO items VALUES (2)")
+    with db.readonly() as conn:
+        assert conn.execute("SELECT id FROM items").fetchall() == [(2,)]
+
+
+def test_transaction_preserves_error_when_sqlite_already_rolled_back(
+    sqlite_db: tuple[sqlite.ManagedConnection, Path],
+) -> None:
+    db, _ = sqlite_db
+    with db.transaction() as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        with db.transaction() as conn:
+            conn.execute("INSERT INTO items VALUES (1)")
+            conn.execute("INSERT OR ROLLBACK INTO items VALUES (1)")
+
+    with db.readonly() as conn:
+        assert conn.execute("SELECT id FROM items").fetchall() == []
 
 
 def test_create_table_and_insert_rows(
