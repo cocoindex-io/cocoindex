@@ -140,6 +140,7 @@ A walkthrough URL means there's a step-by-step guide at
 ### Custom sources / targets / streaming
 - `pdf_to_markdown` — incremental PDF → Markdown with docling (local, no services). *(walkthrough: pdf-to-markdown)*
 - `files_transform` — watch Markdown files → HTML, live mode (local, no services).
+- `context_docs` — refresh two public documentation pages with Context.dev and sync local Markdown files.
 - `csv_to_kafka` — watch CSVs → publish rows to Kafka.
 - `kafka_to_lancedb` — consume Kafka → route to LanceDB tables.
 
