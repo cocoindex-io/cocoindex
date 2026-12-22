@@ -224,3 +224,28 @@ async def test_sync_to_async_iter_cleanup_does_not_block_event_loop() -> None:
     finally:
         producer_release.set()
         await release_task
+
+
+@pytest.mark.asyncio
+async def test_buffered_items_share_executor_trips_and_yield_to_other_tasks() -> None:
+    ready = threading.Event()
+
+    def source() -> Iterator[int]:
+        yield from range(256)
+        ready.set()
+        raise ValueError("after the burst")
+
+    iterator = sync_to_async_iter(source)
+    assert await anext(iterator) == 0
+    assert await asyncio.to_thread(ready.wait, 5)
+    received: list[int] = []
+    progress: list[int] = []
+    loop = asyncio.get_running_loop()
+    loop.call_soon(lambda: progress.append(len(received)))
+    with patch.object(loop, "run_in_executor", wraps=loop.run_in_executor) as submit:
+        with pytest.raises(ValueError, match="after the burst"):
+            async for item in iterator:
+                received.append(item)
+    assert received == list(range(1, 256))
+    assert progress and progress[0] < len(received)
+    assert submit.call_count < len(received) // 2
