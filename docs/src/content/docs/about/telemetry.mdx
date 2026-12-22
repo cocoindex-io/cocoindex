@@ -3,9 +3,15 @@ title: Anonymous *usage telemetry*
 description: >
   What CocoIndex's anonymous usage tracking collects, what it doesn't, and how
   to opt out.
-# Reads the same in both SDK languages (src/lib/lang.ts).
-neutral: true
 ---
+
+<Lang only="rust">
+
+The Rust SDK (the `cocoindex` crate) sends no telemetry. Usage tracking is started only by the Python package: the Rust SDK never starts it, so none of the events described for Python are sent from an app built with the crate. For the same reason, `COCOINDEX_DISABLE_USAGE_TRACKING` and `COCOINDEX_APPLICATION_FOR_TRACKING` have no effect on a Rust app.
+
+</Lang>
+
+<Lang only="python">
 
 CocoIndex sends a small number of anonymous events to help us understand how
 the library is used across platforms and runtimes. Tracking is strictly
@@ -105,3 +111,5 @@ Knowing which platforms and Python versions are in active use helps us prioritiz
 wheel builds, platform support, and compatibility testing. If you have feedback
 about what we track, please [open an issue](https://github.com/cocoindex-io/cocoindex/issues)
 or reach out in our [Discord](https://discord.com/invite/zpA9S2DR7s).
+
+</Lang>
