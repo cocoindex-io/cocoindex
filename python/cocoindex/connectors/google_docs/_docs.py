@@ -408,6 +408,30 @@ class _Delete:
 
 def _lcs(old: Sequence[Paragraph], new: Sequence[Paragraph]) -> list[tuple[int, int]]:
     """The pairs (i, j) of a longest common subsequence of equal paragraphs."""
+    # For insertions alone (or deletions alone), the shorter sequence
+    # matches in full. Taking the earliest equal paragraph, even for
+    # duplicates, agrees with the traceback below and keeps comments in place.
+    m, n = len(old), len(new)
+    pairs: list[tuple[int, int]] = []
+    i = j = prefix = 0
+    while i < m and j < n:
+        if old[i] == new[j]:
+            pairs.append((i, j))
+            i, j = i + 1, j + 1
+            if i == j:
+                prefix = i
+        elif m - i > n - j:
+            i += 1
+        elif m - i < n - j:
+            j += 1
+        else:
+            break
+    if len(pairs) == min(m, n):
+        return pairs
+
+    # Mixed edits need the full comparison only after the common prefix.
+    del pairs[prefix:]
+    old, new = old[prefix:], new[prefix:]
     m, n = len(old), len(new)
     lengths = [[0] * (n + 1) for _ in range(m + 1)]
     for i in range(m - 1, -1, -1):
@@ -417,11 +441,10 @@ def _lcs(old: Sequence[Paragraph], new: Sequence[Paragraph]) -> list[tuple[int, 
                 if old[i] == new[j]
                 else max(lengths[i + 1][j], lengths[i][j + 1])
             )
-    pairs: list[tuple[int, int]] = []
     i = j = 0
     while i < m and j < n:
         if old[i] == new[j]:
-            pairs.append((i, j))
+            pairs.append((prefix + i, prefix + j))
             i, j = i + 1, j + 1
         elif lengths[i + 1][j] >= lengths[i][j + 1]:
             i += 1
