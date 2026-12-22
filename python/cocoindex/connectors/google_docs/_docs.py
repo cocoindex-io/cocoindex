@@ -549,11 +549,18 @@ def plan_write(
 
     seq = 0
     pending: _Insert | None = None  # consecutive new blocks share one insertion
-    for index, block in enumerate(blocks):
+    # New and moved blocks between the same two stationary blocks share
+    # their neighbors. Advance only when we reach a stationary block.
+    stationary = (b.block_id for b in blocks if b.block_id in in_order)
+    left_id: str | None = None
+    right_id = next(stationary, None)
+    for block in blocks:
         block_id = block.block_id
+        if block_id == right_id:
+            left_id, right_id = right_id, next(stationary, None)
         kind = status[block_id]
         if kind in ("new", "move"):
-            place = _placement(state, blocks, index, in_order, anchors)
+            place = _placement(state, left_id, right_id, anchors)
             if place is None and kind == "move":
                 # Nowhere to put it in order (its neighbors are a person's):
                 # it stays where it is, so the next write finds it there too.
@@ -649,24 +656,17 @@ class _Place(NamedTuple):
 
 def _placement(
     state: DocState,
-    blocks: Sequence[Block],
-    index: int,
-    in_order: set[str],
+    before: str | None,
+    after: str | None,
     anchors: set[str],
 ) -> _Place | None:
-    """Where the block at ``index`` goes so it sits in the declared order, or ``None``.
+    """Where to insert between two blocks that keep their place, or ``None``.
 
     After the nearest block before it that keeps its place; else before the
     nearest one after it; at the end when no block keeps its place. ``None``
     when the neighbors that keep their place are a person's, with no
     paragraph boundary of the target's between them.
     """
-    before = next(
-        (b.block_id for b in reversed(blocks[:index]) if b.block_id in in_order), None
-    )
-    after = next(
-        (b.block_id for b in blocks[index + 1 :] if b.block_id in in_order), None
-    )
     if before is not None and before in anchors:
         rng = state.ranges[before]
         return _Place(state.overlapping(rng.start, rng.end)[-1], True, before)

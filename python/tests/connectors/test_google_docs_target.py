@@ -1264,6 +1264,24 @@ def test_the_markdown_subset() -> None:
     )
 
 
+def test_new_sections_before_between_and_after_existing_sections() -> None:
+    doc = FakeDoc("insert_sections")
+
+    def write(markdown: str) -> None:
+        state = _docs.read_document(doc.to_json())
+        for request in _docs.plan_write(state, _blocks(markdown), None).requests:
+            doc.apply(request)
+
+    write("## B\n\n## E\n")
+    on_b, on_e = doc.comment("B"), doc.comment("E")
+    updated = "## A\n\n## B\n\n## C\n\n## D\n\n## E\n\n## F\n"
+    write(updated)
+    assert [text for _, _, text in doc.lines()] == list("ABCDEF")
+    assert doc.comment_survives(on_b) and doc.comment_survives(on_e)
+    state = _docs.read_document(doc.to_json())
+    assert _docs.plan_write(state, _blocks(updated), None).requests == []
+
+
 def test_paragraphs_added_in_and_after_a_section_touch_no_other_range(
     setup: Setup,
 ) -> None:
