@@ -65,7 +65,7 @@ For example, if you have many files in a drive and want to process them file by 
 
 One file can produce several target states, such as one embedding vector per text chunk.
 CocoIndex batches the inserts, updates, and deletes for each file after processing completes.
-Each target backend applies its batch atomically when supported, such as within a database transaction:
+Some target backends apply such a batch atomically, in one database transaction; others commit it statement by statement:
 
 <ComponentWithChunks />
 
