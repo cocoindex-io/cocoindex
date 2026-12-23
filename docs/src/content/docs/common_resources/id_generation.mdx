@@ -46,7 +46,7 @@ The common case is a renamed or moved source file. <Lang only="python">`mount_ea
 If an ID has to stay the same across a rename, use one of these instead:
 
 - Key the component by a value that doesn't change with the file's path, such as a document ID that comes with the source data.
-- Compute the ID from the content yourself, for example as a version 5 UUID of the chunk text. Equal content then gets an equal ID, so if the same text can occur more than once in the target, add a value that tells the occurrences apart.
+- Compute the ID from the content yourself, for example as a version 5 UUID of the chunk text. Use this only when the text is unique across the whole target. Equal content gets an equal ID, so two components that hold the same text declare the same row, and CocoIndex reports no error. The row can then be deleted when one of them no longer declares it, although the other still does.
 
 ## generate_id / generate_uuid
 
