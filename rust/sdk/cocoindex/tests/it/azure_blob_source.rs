@@ -25,7 +25,7 @@ use cocoindex::connectors::azure_blob::{
 };
 use cocoindex::resources::file::{FileLike, PatternFilePathMatcher};
 use cocoindex::{Environment, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use wiremock::http::{HeaderMap, Method};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
