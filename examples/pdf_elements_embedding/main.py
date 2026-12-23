@@ -50,6 +50,8 @@ TEXT_COLLECTION = "PdfElementsText"
 IMAGE_COLLECTION = "PdfElementsImage"
 TEXT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 CLIP_MODEL = "openai/clip-vit-large-patch14"
+# The model repo's commit: a download gets exactly these weights, never a later push.
+CLIP_MODEL_REVISION = "32bd64288804d66eefd0ccbe215aa642df71cc41"
 TOP_K = 5
 
 QDRANT_DB = coco.ContextKey[QdrantClient]("pdf_elements_qdrant")
@@ -121,8 +123,8 @@ _splitter = RecursiveSplitter(
 @functools.cache
 def clip() -> tuple[CLIPModel, CLIPProcessor]:
     return (
-        CLIPModel.from_pretrained(CLIP_MODEL),
-        CLIPProcessor.from_pretrained(CLIP_MODEL),
+        CLIPModel.from_pretrained(CLIP_MODEL, revision=CLIP_MODEL_REVISION),
+        CLIPProcessor.from_pretrained(CLIP_MODEL, revision=CLIP_MODEL_REVISION),
     )
 
 
@@ -131,7 +133,8 @@ def _features(out: Any) -> torch.Tensor:
     return out.pooler_output if hasattr(out, "pooler_output") else out
 
 
-@coco.fn.as_async(runner=coco.GPU, deps=CLIP_MODEL)  # re-embed if the model changes
+# Re-embed if the model or its revision changes.
+@coco.fn.as_async(runner=coco.GPU, deps=(CLIP_MODEL, CLIP_MODEL_REVISION))
 def clip_embed_image(data: bytes) -> list[float]:
     model, processor = clip()
     inputs = processor(
