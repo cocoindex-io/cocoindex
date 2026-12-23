@@ -597,6 +597,12 @@ table.declare_row(&ctx, &row)?;
 
 CocoIndex writes rows in batches: each upsert or delete statement carries up to 2,000 rows, and the statements of a batch run concurrently over the pool.
 
+:::caution[A batch is not atomic]
+The statements of a batch each take their own connection from the pool and commit on their own. Nothing wraps them in one transaction, so while a batch is being applied a reader of the table can see some of its rows and not others.
+
+A statement that fails does not undo the statements that already committed. CocoIndex retries the failed work on the next run, which finishes the batch.
+:::
+
 #### Vector indexes (attachment)
 
 Declare a pgvector index on a vector column of the table. CocoIndex tracks the index spec and automatically creates, recreates, or drops the index as needed.
