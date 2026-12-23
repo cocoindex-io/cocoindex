@@ -82,6 +82,10 @@ struct SimpleLanguageConfig {
     name: String,
     aliases: Vec<String>,
     separator_regex: Vec<Regex>,
+    /// Whether a separator's leading non-whitespace text is source to keep
+    /// (the default config's punctuation: `. `, `; `, a bullet's `- `) rather
+    /// than a delimiter to drop (a custom language's `---`).
+    keeps_separator_text: bool,
 }
 
 static DEFAULT_LANGUAGE_CONFIG: LazyLock<SimpleLanguageConfig> =
@@ -99,6 +103,7 @@ static DEFAULT_LANGUAGE_CONFIG: LazyLock<SimpleLanguageConfig> =
         .into_iter()
         .map(|s| Regex::new(s).unwrap())
         .collect(),
+        keeps_separator_text: true,
     });
 
 enum ChunkKind<'t> {
@@ -152,17 +157,36 @@ impl<'t, 's: 't> Iterator for TextChunksIter<'t, 's> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let start_pos = self.next_start_pos?;
-        let end_pos = match self.matches_iter.next() {
-            Some(grp) => {
-                self.next_start_pos = Some(self.range.start + grp.end());
-                self.range.start + grp.start()
-            }
-            None => {
-                self.next_start_pos = None;
-                if start_pos >= self.range.end {
-                    return None;
+        // A separator's text is between two pieces, so a chunk boundary there
+        // drops it. A custom language's separators are delimiters, meant to
+        // go; the default config's whitespace too, but the punctuation its
+        // separators lead with (`. `, `; `, `- `) must land in a chunk.
+        let end_pos = loop {
+            match self.matches_iter.next() {
+                Some(grp) => {
+                    let sep_start = self.range.start + grp.start();
+                    let sep = grp.as_str();
+                    let lead = if self.lang_config.keeps_separator_text {
+                        sep.find(char::is_whitespace).unwrap_or(sep.len())
+                    } else {
+                        0
+                    };
+                    // With only whitespace before it, the separator splits off
+                    // no text: it begins the piece (a list bullet's `- `).
+                    if lead > 0 && self.full_text[start_pos..sep_start].trim().is_empty() {
+                        continue;
+                    }
+                    // Otherwise its leading punctuation ends the piece before.
+                    self.next_start_pos = Some(self.range.start + grp.end());
+                    break sep_start + lead;
                 }
-                self.range.end
+                None => {
+                    self.next_start_pos = None;
+                    if start_pos >= self.range.end {
+                        return None;
+                    }
+                    break self.range.end;
+                }
             }
         };
         Some(InternalChunk {
@@ -963,6 +987,7 @@ impl RecursiveChunker {
                 name: lang.language_name,
                 aliases: lang.aliases,
                 separator_regex,
+                keeps_separator_text: false,
             });
             if custom_languages
                 .insert(
@@ -1816,5 +1841,56 @@ in {
         assert_eq!(&text[chunks[0].range.start..chunks[0].range.end], "Part1");
         assert_eq!(&text[chunks[1].range.start..chunks[1].range.end], "Part2");
         assert_eq!(&text[chunks[2].range.start..chunks[2].range.end], "Part3");
+    }
+
+    /// The chunks' non-whitespace text, in order: equal to the source's when
+    /// no chunk boundary dropped any of it.
+    fn non_whitespace(chunks: &[&str]) -> String {
+        chunks
+            .concat()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    }
+
+    #[test]
+    fn a_chunk_boundary_keeps_the_separators_punctuation() {
+        let chunker = RecursiveChunker::new(RecursiveSplitConfig::default()).unwrap();
+        let config = RecursiveChunkConfig {
+            chunk_size: 100,
+            min_chunk_size: Some(20),
+            chunk_overlap: Some(0),
+        };
+        // A bullet item too long to join the chunk before it starts the next
+        // chunk with its `- ` (reStructuredText and Markdown alike, and an
+        // indented one), and a sentence boundary keeps its period.
+        let cases = [
+            "Other enhancements\n^^^^^^^^^^^^^^^^^^\n- A short first item (:issue:`1`)\n\
+             - :meth:`.DataFrameGroupBy.cumsum` and :meth:`.DataFrameGroupBy.cumprod` now work on strings\n",
+            "Notes on this release, written before the list of the changes that follows it:\n\n  \
+             - an indented bullet item that is much too long to fit in the chunk before it at all\n",
+            "The first sentence of this paragraph is fairly long already. The second sentence is \
+             long as well, so the paragraph must split.",
+        ];
+        for text in cases {
+            let chunks = chunker.split(&CodeSource::with_language(text, "rst"), config.clone());
+            let texts: Vec<&str> = chunks
+                .iter()
+                .map(|c| &text[c.range.start..c.range.end])
+                .collect();
+            assert!(texts.len() > 1, "{text:?} splits: {texts:?}");
+            assert_eq!(non_whitespace(&texts), non_whitespace(&[text]), "{texts:?}");
+        }
+        let text = cases[0];
+        let chunks = chunker.split(&CodeSource::with_language(text, "rst"), config.clone());
+        assert!(
+            chunks
+                .iter()
+                .any(|c| text[c.range.start..].starts_with("- :meth:")),
+            "the long bullet item starts a chunk with its bullet"
+        );
+        let text = cases[2];
+        let chunks = chunker.split(&CodeSource::with_language(text, "rst"), config);
+        assert!(text[..chunks[0].range.end].ends_with("already."));
     }
 }

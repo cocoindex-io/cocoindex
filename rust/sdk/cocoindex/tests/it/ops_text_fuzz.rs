@@ -62,16 +62,9 @@ fn check_chunks(text: &str, chunks: &[Chunk], context: &str) {
     }
 }
 
-/// Punctuation the default separators consume (`[\.\?!]\s+`, `[;:\-—]\s+`,
-/// `,\s+` and their CJK forms): a split at such a separator leaves the
-/// punctuation in neither chunk (`"aaaa. bbbb"` at size 6 gives `"aaaa"`,
-/// `"bbbb"`). Shared with the Python splitter, which uses the same core.
-const SEPARATOR_PUNCTUATION: &[char] = &[
-    '.', '?', '!', ';', ':', '-', '—', ',', '。', '？', '！', '；', '：', '，',
-];
-
-/// Every char of `text` lies in some chunk, except whitespace and the
-/// punctuation of a separator a split consumed.
+/// Every char of `text` lies in some chunk, except whitespace: a split at a
+/// separator drops only the whitespace in it, and keeps its punctuation (`. `,
+/// `; `, a bullet's `- `) in a chunk.
 fn check_coverage(text: &str, chunks: &[Chunk], context: &str) {
     let mut covered = vec![false; text.len()];
     for chunk in chunks {
@@ -80,10 +73,7 @@ fn check_coverage(text: &str, chunks: &[Chunk], context: &str) {
     for (offset, ch) in text.char_indices() {
         assert!(
             // A grammar may skip a byte order mark like whitespace.
-            ch.is_whitespace()
-                || ch == '\u{feff}'
-                || SEPARATOR_PUNCTUATION.contains(&ch)
-                || covered[offset],
+            ch.is_whitespace() || ch == '\u{feff}' || covered[offset],
             "{context}: char {ch:?} at byte {offset} is in no chunk"
         );
     }
