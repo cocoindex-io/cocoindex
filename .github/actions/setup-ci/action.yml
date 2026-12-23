@@ -120,7 +120,12 @@ runs:
         dest="${RUNNER_TEMP//\\//}/protoc"
         curl -fsSL --retry 5 -o "$dest.zip" \
           "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-$asset.zip"
-        unzip -q -o "$dest.zip" -d "$dest"
+        # Git Bash on the Windows image of 2026-12-07 has no `unzip`.
+        if [ "$RUNNER_OS" = Windows ]; then
+          pwsh -NoProfile -Command "Expand-Archive -Force -Path '$dest.zip' -DestinationPath '$dest'"
+        else
+          unzip -q -o "$dest.zip" -d "$dest"
+        fi
         echo "$dest/bin" >> "$GITHUB_PATH"
         "$dest/bin/protoc" --version
 
