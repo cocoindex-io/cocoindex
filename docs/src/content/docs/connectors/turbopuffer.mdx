@@ -60,6 +60,8 @@ Turbopuffer uses a single client object that owns the API key and region. Constr
 <Fragment slot="python">
 
 ```python
+import os
+
 from cocoindex.connectors import turbopuffer
 
 client = turbopuffer.AsyncTurbopuffer(
@@ -114,6 +116,8 @@ The key name is load-bearing across runs — it's the stable identity CocoIndex 
 <Fragment slot="python">
 
 ```python
+import os
+
 from cocoindex.connectors import turbopuffer
 import cocoindex as coco
 
