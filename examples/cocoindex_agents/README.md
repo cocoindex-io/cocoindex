@@ -26,11 +26,11 @@ root:
 ```sh
 uv run maturin develop                                   # build CocoIndex from this checkout
 uv sync --extra litellm --inexact                        # the model client
-uv pip install --no-deps -e examples/cocoindex_agents    # this package, into the same environment
-uv pip install trafilatura                               # page extraction; the package imports it at start-up
+uv pip install -e examples/cocoindex_agents              # this package and its dependencies, into the same environment
 ```
 
-Keep `--inexact` on later syncs: a plain `uv sync` removes the last install.
+Keep `--inexact` on later syncs: a plain `uv sync` uninstalls what all three
+steps installed, the CocoIndex build included.
 
 The model is `openai/gpt-6.1-terra`, or the LiteLLM model named in
 `$LLM_MODEL`. Put that provider's key in the environment, for example
@@ -53,7 +53,7 @@ update report, then the answer. It keeps its state in `./.coco_db`, or in
 changed it makes no model call, and after you edit one file only that file's
 work runs again. Delete `.coco_db` to start from scratch.
 
-Two more ways to run it:
+Three more ways to run it:
 
 - **The sample flows** under `flows/` come with their data, and their runner
   adds `--stats` for cache usage and `--plan` for the plan it chose:
@@ -82,8 +82,7 @@ Two more ways to run it:
 
 ## Running the tests
 
-From the repository root, after the one-time setup under [Running](#running)
-(`trafilatura` included: the tools import it, so every test needs it):
+From the repository root, after the one-time setup under [Running](#running):
 
 ```sh
 uv run pytest examples/cocoindex_agents/tests
