@@ -129,6 +129,13 @@ class Settings(NamedTuple):
     config: ConfigValue | StringValue  # works — variants are distinguished by tag
 ```
 
+## Changing a return type
+
+A stored return value is read back into the function's current return annotation. [Stable type IDs](../advanced_topics/memoization_keys#use-stable-type-ids-across-refactors) (`__coco_memo_type_id__`, `coco.prev_type_id()`) apply only to memo keys and do nothing for a stored return value.
+
+- **Renaming or moving the class**: a dataclass, NamedTuple or Pydantic model is stored without its class name, so the stored value can still be read into the renamed class. A type registered with `@coco.serialize_by_pickle` is stored with its module and class name, so a value stored under the old name can't be read.
+- **Renaming or retyping a field**: this does not change the function's own source, so on its own it does not invalidate the memo, and a stored value that no longer matches fails to deserialize. Bump the function's [`version`](./function#version) in the same change.
+
 ## Troubleshooting
 
 ### `DeserializationError: Cannot build msgspec Decoder`
@@ -142,7 +149,7 @@ This typically means an unsupported union type. The error message includes a hin
 The type annotation doesn't match the serialized data. Common causes:
 
 - **Missing return type annotation** on a memoized function — add `-> YourType` to the function signature.
-- **Changed type structure** between runs — if you renamed or restructured a dataclass, the cached data won't match. Rebuild the cache by running [`app.update(full_reprocess=True)`](./app#updating-an-app) or [`cocoindex update --full-reprocess`](../cli).
+- **Changed type structure** between runs — if you renamed or retyped a field of a dataclass, the cached data may not match. Bump the function's [`version`](./function#version), or rebuild the whole cache by running [`app.update(full_reprocess=True)`](./app#updating-an-app) or [`cocoindex update --full-reprocess`](../cli).
 - **Forward reference not resolved** — if your type annotation uses a string forward reference, ensure the type is defined before the function is first called.
 
 ### `UnpicklingError: Forbidden global during unpickling`
