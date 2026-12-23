@@ -37,7 +37,7 @@ inputs:
       Install lld on a Linux arm64 runner, whose image has none. Linux arm64
       links through `dev/cc_with_lld.sh`, which uses lld where it is
       installed and GNU ld otherwise. For a job that links enough to gain
-      from it: it cut the Rust SDK hooks from 533 s to 176 s, and left the
+      from it: it cut the Rust SDK hooks from 533 s to 176-267 s, and left the
       `build-test` hooks where they were (237 s without lld, 247 s with).
     default: "false"
   min-free-disk-gib:
