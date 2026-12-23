@@ -7,6 +7,8 @@ Mocks the ``oci`` SDK via ``sys.modules`` injection — same pattern as
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import sys
 from datetime import datetime, timezone
@@ -82,6 +84,8 @@ class MockObjectStorageClient:
 
     def __init__(self) -> None:
         self._objects: dict[str, tuple[bytes, datetime, str]] = {}
+        # Objects uploaded in parts: neither the listing nor HEAD gives an MD5.
+        self._multipart: set[str] = set()
         # Per-object 404 simulation (set via ``mark_missing``).
         self._missing: set[str] = set()
         self.head_object_calls: list[str] = []
@@ -112,6 +116,16 @@ class MockObjectStorageClient:
     def set_page_size(self, n: int) -> None:
         self._page_size = n
 
+    def mark_multipart(self, object_name: str) -> None:
+        self._multipart.add(object_name)
+
+    def _md5(self, object_name: str) -> str | None:
+        """Base64 MD5 of the body, which is unrelated to the ETag."""
+        if object_name in self._multipart:
+            return None
+        body, _, _ = self._objects[object_name]
+        return base64.b64encode(hashlib.md5(body).digest()).decode()
+
     # --- Mock SDK surface ---
 
     def list_objects(self, **kwargs: Any) -> _MockListObjectsResponse:
@@ -133,7 +147,7 @@ class MockObjectStorageClient:
                     name=name,
                     size=len(body),
                     time_modified=modified,
-                    md5=etag,
+                    md5=self._md5(name),
                     etag=etag,
                 )
             )
@@ -145,13 +159,15 @@ class MockObjectStorageClient:
         if name in self._missing or name not in self._objects:
             raise _MockServiceError(404, f"NotFound: {name}")
         body, modified, etag = self._objects[name]
-        return _MockHeadObjectResponse(
-            headers={
-                "content-length": str(len(body)),
-                "last-modified": format_datetime(modified),
-                "etag": etag,
-            }
-        )
+        headers = {
+            "content-length": str(len(body)),
+            "last-modified": format_datetime(modified),
+            "etag": etag,
+        }
+        md5 = self._md5(name)
+        if md5 is not None:
+            headers["content-md5"] = md5
+        return _MockHeadObjectResponse(headers=headers)
 
     def get_object(self, **kwargs: Any) -> _MockGetObjectResponse:
         self.get_object_calls.append(kwargs)
@@ -1286,6 +1302,76 @@ async def test_oci_live_view_skips_scan_after_a_clean_scan(
     await _run_live(app)
     assert oci_client.list_objects_calls == []
     assert _stored() == {"a.txt": b"a"}
+
+
+# --- Scan and live events agree on whether an object changed ---
+
+
+_processed: list[str] = []
+
+
+@coco.fn(memo=True)
+async def _process_object(file: OCIFile) -> None:
+    _processed.append(file.file_path.object_name)
+    coco.declare_target_state(
+        GlobalDictTarget.target_state(file.file_path.object_name, await file.read())
+    )
+
+
+class _Events:
+    """A ``LiveStream[bytes]`` that delivers ``payloads`` and ends."""
+
+    def __init__(self, payloads: list[bytes]) -> None:
+        self._payloads = payloads
+
+    async def watch(self, subscriber: LiveStreamSubscriber[bytes]) -> None:
+        for payload in self._payloads:
+            await (await subscriber.send(payload)).ready()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multipart", [False, True], ids=["single_part", "multipart"])
+async def test_oci_live_event_for_unchanged_object_is_not_reprocessed(
+    request: pytest.FixtureRequest,
+    oci_client: MockObjectStorageClient,
+    multipart: bool,
+) -> None:
+    """The scan reads an object's metadata from the listing and a live event reads
+    it from HEAD: an unchanged object stays memoized across both, in either order,
+    and a changed one is processed again."""
+    GlobalDictTarget.store.clear()
+    oci_client.put("a.txt", b"a", etag="etag-1")
+    if multipart:
+        oci_client.mark_multipart("a.txt")
+    env = common.create_test_env(__file__, suffix=request.node.name)
+    events: list[bytes] = []
+
+    @coco.fn
+    async def app_main() -> None:
+        walker = list_objects(oci_client, "ns", "bucket", live_stream=_Events(events))
+        await coco.mount_each(_process_object, walker.items())
+
+    app = coco.App(
+        coco.AppConfig(name="oci_unchanged_object", environment=env), app_main
+    )
+
+    async def run() -> list[str]:
+        _processed.clear()
+        await _run_live(app)
+        return list(_processed)
+
+    assert await run() == ["a.txt"]
+
+    events.append(_event("ns", "bucket", "a.txt"))
+    assert await run() == []
+    assert oci_client.head_object_calls == ["a.txt"]
+
+    events.clear()
+    assert await run() == []
+
+    oci_client.put("a.txt", b"b", etag="etag-2")
+    assert await run() == ["a.txt"]
+    assert _stored() == {"a.txt": b"b"}
 
 
 # ===========================================================================
