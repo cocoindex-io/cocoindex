@@ -32,7 +32,7 @@ from typing import (
 )
 
 from . import core
-from .component_ctx import _context_var, get_context_from_ctx
+from .component_ctx import _context_var, get_tracking_context_from_ctx
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -201,7 +201,7 @@ def logic_propagated_to_callers(fn: Callable[..., Any]) -> Callable[..., Any]:
     Raises:
         RuntimeError: when called outside an active component context.
     """
-    owner_fn_ctx = get_context_from_ctx()._core_fn_call_ctx
+    owner_fn_ctx = get_tracking_context_from_ctx()._core_fn_call_ctx
     if _is_async_callable(fn):
         return _AsyncPropagatedCallback(fn, owner_fn_ctx)
     return _SyncPropagatedCallback(fn, owner_fn_ctx)

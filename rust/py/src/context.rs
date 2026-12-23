@@ -179,6 +179,14 @@ impl PyFnCallContext {
         Ok(())
     }
 
+    /// Join a snapshot of `body_fn_ctx`, the frame a batched function's body
+    /// ran in on behalf of this call and others: what it recorded counts as
+    /// this frame's own. See `FnCallContext::join_body_shared`.
+    pub fn join_body_shared(&self, body_fn_ctx: &PyFnCallContext) -> PyResult<()> {
+        self.0.join_body_shared(&body_fn_ctx.0);
+        Ok(())
+    }
+
     /// Join a tunneled callback's collector frame; what it offered is addressed
     /// to `owner`, the frame that created the tunnel. See
     /// `FnCallContext::join_tunneled_child`.

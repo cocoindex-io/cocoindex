@@ -19,7 +19,7 @@ import multiprocessing as mp
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from contextvars import Context, ContextVar
+from contextvars import Context, ContextVar, copy_context
 from typing import Any, Callable, Coroutine, NamedTuple, TypeVar, ParamSpec
 
 from . import core
@@ -82,6 +82,9 @@ class Runner(ABC):
 
         This is async to avoid blocking the event loop while waiting for execution.
         The function itself is sync but execution may involve I/O (e.g., subprocess).
+        Run it in-process in a copy of the caller's context, as `asyncio.to_thread`
+        does: the body reads its caller's context values and records what it calls
+        into the caller's memo through that context.
         """
         ...
 
@@ -497,7 +500,9 @@ class GPURunner(Runner):
         """Execute a sync function.
 
         Acquires a GPU from the pool, sets current GPU context, then:
-        - In-process (default): offloads to the dedicated GPU thread pool.
+        - In-process (default): offloads to the dedicated GPU thread pool, in a
+          copy of the caller's context (as ``asyncio.to_thread`` does), so a
+          sync body runs in its caller's context as an async one does.
         - Subprocess mode: via execute_in_subprocess.
         """
         assignment = await self._acquire_gpu()
@@ -511,10 +516,11 @@ class GPURunner(Runner):
                 *args,
                 **kwargs,
             )
+        call = functools.partial(
+            _run_with_gpu_context, gpu_ids, self._fraction, fn, *args, **kwargs
+        )
         try:
-            future = self._get_gpu_executor().submit(
-                _run_with_gpu_context, gpu_ids, self._fraction, fn, *args, **kwargs
-            )
+            future = self._get_gpu_executor().submit(copy_context().run, call)
         except BaseException:
             assignment.release()
             raise

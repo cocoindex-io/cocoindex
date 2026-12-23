@@ -497,6 +497,36 @@ async def test_runner_queue_sharing() -> None:
     assert runner.call_count == 2
 
 
+@pytest.mark.asyncio
+async def test_batched_fns_on_one_runner_share_its_queue() -> None:
+    """Batched functions on the same runner share its batch queue: under the
+    default `max_in_flight`, a batch of one waits for the other's to finish."""
+    runner = MockRunner()
+    started: list[str] = []
+    release = asyncio.Event()
+
+    @coco.fn.as_async(batching=True, runner=runner)
+    async def fn_a(xs: list[int]) -> list[int]:
+        started.append("a")
+        await release.wait()
+        return xs
+
+    @coco.fn.as_async(batching=True, runner=runner)
+    async def fn_b(xs: list[int]) -> list[int]:
+        started.append("b")
+        return xs
+
+    task_a = asyncio.create_task(fn_a(1))
+    await wait_for_condition(lambda: started == ["a"])
+    task_b = asyncio.create_task(fn_b(2))
+    await asyncio.sleep(0.05)
+    assert started == ["a"]
+
+    release.set()
+    assert list(await asyncio.gather(task_a, task_b)) == [1, 2]
+    assert started == ["a", "b"]
+
+
 # ============================================================================
 # Runner with multiple arguments tests
 # ============================================================================
@@ -1009,6 +1039,22 @@ async def test_batching_clears_idle_batcher() -> None:
 
 
 @pytest.mark.asyncio
+async def test_batcher_that_fails_to_start_leaves_nothing_behind() -> None:
+    """A call whose batcher cannot be created leaves no batcher behind."""
+
+    def not_a_limiter(_: object) -> Any:
+        return "not a limiter"
+
+    @coco.fn.as_async(batching=True, rate_limiter=not_a_limiter)
+    async def misconfigured(xs: list[int]) -> list[int]:
+        return xs
+
+    with pytest.raises(TypeError, match="must return a RateLimiter"):
+        await misconfigured(1)
+    assert misconfigured._batchers == {}  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
 async def test_batching_shares_batcher_while_in_flight() -> None:
     """Concurrent calls share a single batcher slot (refcounted by in-flight
     count); the slot is removed once they all drain."""
@@ -1023,12 +1069,14 @@ async def test_batching_shares_batcher_while_in_flight() -> None:
     task3 = asyncio.create_task(tracked_double(3))
 
     # All three in-flight calls share one batcher slot, refcounted to 3.
-    await wait_for_condition(
-        lambda: (
-            len(tracked_double._batchers) == 1
-            and next(iter(tracked_double._batchers.values())).in_flight == 3
-        )
-    )
+    def _slots() -> list[Any]:
+        return [
+            slot
+            for group in tracked_double._batchers.values()
+            for slot in group.by_env.values()
+        ]
+
+    await wait_for_condition(lambda: len(_slots()) == 1 and _slots()[0].in_flight == 3)
 
     tracker.input_events[1].set()
     for v in [2, 3]:

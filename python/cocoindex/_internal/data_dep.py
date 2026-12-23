@@ -32,7 +32,7 @@ import weakref
 from typing import Any, Awaitable, Callable, NamedTuple, Sequence
 
 from . import core
-from .component_ctx import _context_var, get_context_from_ctx
+from .component_ctx import _context_var, get_tracking_context_from_ctx
 from .serde import get_param_annotation, make_deserialize_fn, qualified_name
 from .typing import MemoStateOutcome
 from .context_keys import resolve_awaitables_sync
@@ -212,7 +212,7 @@ def use_data_dep(kind: DataDep, /, *, key: object, state: object) -> None:
             f"coco.use_data_dep() takes a coco.DataDep constructed at module "
             f"import, got {kind!r}"
         )
-    fn_ctx = get_context_from_ctx()._core_fn_call_ctx
+    fn_ctx = get_tracking_context_from_ctx()._core_fn_call_ctx
     if fn_ctx.closed:
         raise RuntimeError(
             f"coco.use_data_dep({kind!r}, key={reprlib.repr(key)}) called after "

@@ -1850,6 +1850,30 @@ impl FnCallContext {
         self.merge_child_inner(child_inner);
     }
 
+    /// Merge a snapshot of `body_fn_ctx`, a frame that ran this frame's own
+    /// body on behalf of several calls at once (a batched function's body,
+    /// joined into each call's frame), without consuming it.
+    ///
+    /// What the body frame recorded counts as this frame's own, as if the
+    /// body had run in this frame: its function logic deps (its own, and its
+    /// children's as its flag let through) are added here unconditionally,
+    /// and its entry-only deps stay in this frame's entry. Everything else
+    /// merges as for [`join_child_shared`](Self::join_child_shared), from a
+    /// snapshot, so the body frame can be joined into each call's frame in
+    /// turn. Create the body frame with the function's
+    /// `propagate_children_fn_logic`.
+    pub fn join_body_shared(&self, body_fn_ctx: &FnCallContext) {
+        let mut body_inner = body_fn_ctx.update(|inner| inner.clone());
+        body_fn_ctx.close();
+        let own_logic = std::mem::take(&mut body_inner.fn_logic_deps);
+        let entry_only = std::mem::take(&mut body_inner.entry_only_fn_logic_deps);
+        self.merge_child_inner(body_inner);
+        self.update(|inner| {
+            inner.fn_logic_deps.extend(own_logic);
+            inner.entry_only_fn_logic_deps.extend(entry_only);
+        });
+    }
+
     pub fn add_fn_logic_dep(&self, fp: Fingerprint) {
         self.update(|inner| {
             inner.fn_logic_deps.insert(fp);
@@ -2371,6 +2395,27 @@ mod fn_call_context_tests {
     }
 
     #[test]
+    fn body_frame_records_as_its_parents_own() {
+        // A `"self"` function's batched body: the dep it records itself and a
+        // tunnel resolved in it are the function's own; a nested function's
+        // logic is not offered, as it would not be without batching.
+        let parent = FnCallContext::new(false);
+        let body = FnCallContext::new(false);
+        body.add_fn_logic_dep(fp("dep"));
+        let nested = FnCallContext::new(true);
+        nested.add_fn_logic_dep(fp("nested"));
+        body.join_child(&nested);
+        tunneled_call(&body, &body, &[fp("cb")]);
+        parent.join_body_shared(&body);
+        assert_eq!(fn_logic_deps(&parent), [fp("dep")].into());
+        assert_eq!(entry_logic_deps(&parent), [fp("dep"), fp("cb")].into());
+        // Joined as a child, the body's own dep would be dropped.
+        let as_child = FnCallContext::new(false);
+        as_child.join_child_shared(&body);
+        assert!(entry_logic_deps(&as_child).is_empty());
+    }
+
+    #[test]
     fn joins_close_the_child_frame() {
         let parent = FnCallContext::new(true);
         let a = FnCallContext::new(true);
@@ -2381,6 +2426,9 @@ mod fn_call_context_tests {
         parent.join_child_shared(&b);
         parent.join_tunneled_child(&c, parent.id());
         assert!([&a, &b, &c].iter().all(|ctx| ctx.is_closed()));
+        let d = FnCallContext::new(false);
+        parent.join_body_shared(&d);
+        assert!(d.is_closed());
         assert!(!parent.is_closed());
     }
 }
