@@ -942,7 +942,7 @@ When batching is enabled:
 - The function implementation receives a `list[T]` and returns a `list[R]`
 - The external signature becomes `async T -> R` (single input, single output)
 - Concurrent calls are collected and processed together
-- The implementation runs outside the calling components — see [Context values in a batched body](#context-values-in-a-batched-body)
+- One batch serves calls from many components; see [Context values in a batched body](#context-values-in-a-batched-body) for what the implementation can do
 
 </Lang>
 
@@ -1032,6 +1032,8 @@ async def embed(texts: list[str]) -> list[list[float]]:
     return await client.embed(texts)
 ```
 
+Calls made inside different calls to [GPU functions](#runner) never share a batch, and the bound applies to the batches of each such call separately: up to `n` batches run at once inside each GPU call, and up to `n` more for the calls made outside any. `rate_limiter` stays one limit across all of them.
+
 </Lang>
 
 #### Pacing batches with a rate limiter
@@ -1070,20 +1072,20 @@ class Client:
 
 #### Context values in a batched body
 
-One batch merges calls from many components, so the body runs outside any of them: `coco.use_context(...)` inside a `batching=True` body raises `RuntimeError: No ComponentContext available`. Resolve context values in the caller — a `@coco.fn` function or method running inside the component — and pass them to the batched function as extra arguments:
+One batch merges calls from many components, so the body runs on behalf of all of them. `coco.use_context(...)` works inside it, and what the body depends on, such as the context values it reads and, as the function's [`logic_tracking`](#logic_tracking) allows, the logic of the `@coco.fn` functions it calls, is recorded for every call in the batch. A memo entry belongs to one component, so a memoized function the body calls runs without its memo.
 
 ```python
 EMBED_CLIENT = coco.ContextKey[EmbedClient]("embed_client")
 
 @coco.fn.as_async(batching=True, max_batch_size=64)
-async def _embed_batch(texts: list[str], client: EmbedClient) -> list[list[float]]:
+async def embed(texts: list[str]) -> list[list[float]]:
+    client = coco.use_context(EMBED_CLIENT)
     return await client.embed(texts)
-
-@coco.fn
-async def embed(text: str) -> list[float]:
-    client = coco.use_context(EMBED_CLIENT)  # inside the component
-    return await _embed_batch(text, client)
 ```
+
+The body acts on none of the calls' components: what acts on one, such as declaring target states, mounting components, `coco.use_state()` and `generate_id()`, raises `RuntimeError` there, also in a function the body calls. `generate_uuid()` does not raise, but without its memo it returns a new UUID on every run. Do these in the caller, with the value the batched function returns. Record a [data dependency](#data-dependencies-datadep-and-use_data_dep) of one item there too: one recorded in the body is recorded for every call in the batch, so a change to it reruns them all.
+
+A batch holds calls from one environment only, so the body reads that environment's context values. Calls made outside any component batch only with each other, and `coco.use_context(...)` raises in their body.
 
 Only the first parameter is batched. Every other argument is passed through to the body unchanged and is part of the key that selects the batcher (so is `self`, for methods): calls share a batcher only when these arguments compare equal, which also means they must be hashable. Pass them the same way on every call. An explicit value and the default, or the same value given positionally and by keyword, select different batchers, and the calls are never batched together.
 
@@ -1161,6 +1163,8 @@ The `runner` <Lang only="python">parameter</Lang><Lang only="rust">argument</Lan
 
 Like batching, a runner requires an async interface, so it is always set with `@coco.fn.as_async(runner=...)`, on a plain `def` or an `async def` body. `@coco.fn(runner=...)` raises `ValueError` when applied.
 
+Without batching, the body serves one call, so in-process it runs in its caller's component and context, as the body of a function without a runner does: it reads context values, observes the caller's [timeout](../advanced_topics/timeouts), and a memoized function it calls is memoized in the caller's component, so that function's arguments must be ones a memo key can be built from. With batching, the body serves many calls; see [Context values in a batched body](#context-values-in-a-batched-body).
+
 </Lang>
 
 {/* Rust: rust/sdk/cocoindex/tests/it/batching_runner.rs (`runner = GPU`, `GPURunner::fraction`) */}
@@ -1206,12 +1210,16 @@ let result = whole_gpu(&ctx, item).await?;
 The `coco.GPU` runner:
 
 - Takes a whole GPU per call by default; `coco.GPU(0.5)` asks for half of one, so two such calls can share a card. Inside the function, `coco.current_gpu()` returns the id of the GPU the call was given
-- Runs in-process by default. The GPU pool decides how many calls run at once: one at a time on a single GPU at the default fraction, more with several GPUs or a smaller fraction. Batched functions on the same runner also share one batch queue, so their batches follow the [`max_in_flight`](#batching) rule as well
+- Runs in-process by default. The GPU pool decides how many calls run at once: one at a time on a single GPU at the default fraction, more with several GPUs or a smaller fraction. Batched functions on the same runner also share one batch queue, so their batches follow the [`max_in_flight`](#batching) rule as well; inside other GPU functions, they share one queue for each caller's share
 - Sync functions run on a dedicated GPU thread to avoid blocking the event loop. The thread cannot be interrupted, so a cancelled call keeps its GPU until the thread finishes
+- A GPU function called inside another GPU function, directly or through a batched function, takes its share out of its caller's instead of the pool, so it never waits for the share its caller holds. It runs on its caller's GPU, even when another is free, and in subprocess mode in its caller's worker. Calls taken out of one share are admitted as the pool admits calls to a GPU of that size: inside `coco.GPU`, `coco.GPU` calls run one at a time and `coco.GPU(0.25)` calls four at once; inside `coco.GPU(0.5)`, `coco.GPU(0.25)` calls run two at once. A call asking for more than its caller holds, such as `coco.GPU` inside `coco.GPU(0.5)`, runs on all of its caller's share, and `coco.current_gpu_fraction()` reports that share. The caller keeps its GPU until every call taken out of its share, and every batch run on it, has finished. The caller's own work on the GPU is not counted: its share is open to what it calls as if it were waiting for them. Calls made on different shares are never batched together, even to a batched function without a runner, whose body runs on the share its calls were made on: one batch waiting for a GPU must never hold back another whose caller holds that GPU
+- A GPU function called in a component that a GPU function mounts takes its share from the pool like any other call, so a GPU function that waits for such a component, with `use_mount` or a mount handle's `ready()`, can still hang on one GPU
 - Set the environment variable `COCOINDEX_RUN_GPU_IN_SUBPROCESS=1` to run in a subprocess for GPU memory isolation
 
 :::caution[Subprocess mode]
 `coco.current_gpu()` reports the same assignment inside the subprocess as it does in-process.
+
+The function runs outside its caller's component, which stays in the parent process. `coco.use_context()` raises there, and a `@coco.fn` it calls runs without memoization or change tracking (a GPU function it calls still takes its share out of its caller's, as above): changing that function's logic does not invalidate the caller's memo. Resolve context values in the caller and pass them in as arguments.
 
 Each GPU gets its own workers. A call runs on an idle worker of its GPU, and a new worker starts only when all of that GPU's workers are busy, up to a cap; workers stay resident for the life of the process. Each is a separate interpreter with its own CUDA context, costing hundreds of MB of device memory before your model allocates anything, and with its own copy of any model your function caches and its own allocator cache. A fractional runner like `coco.GPU(0.25)`, which lets four calls share a card, can therefore end up with four of each on that card.
 
