@@ -43,7 +43,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cocoindex_core::engine::component::RunCompleteness;
 use cocoindex_utils::fingerprint::Fingerprint;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
@@ -495,7 +495,7 @@ struct SessionToken {
 /// The identity material IMDS serves to an instance.
 struct InstanceIdentity {
     leaf_cert_pem: String,
-    leaf_key: RsaPrivateKey,
+    leaf_key: PrivateKey,
     intermediate_cert_pem: String,
 }
 
@@ -583,7 +583,7 @@ impl InstancePrincipal {
     /// key pair, and a federation request signed with the instance's key.
     async fn federate(&self) -> Result<SessionToken> {
         let identity = self.identity().await?;
-        let session_key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
+        let session_key = PrivateKey::new(&mut getrandom::SysRng, 2048)
             .map_err(|e| Error::engine(format!("generate OCI session key: {e}")))?;
         let public_pem = session_key
             .to_public_key()
@@ -1046,14 +1046,14 @@ impl OciClient {
 /// Load an RSA private key from PEM: PKCS#8 (`BEGIN PRIVATE KEY`), PKCS#1
 /// (`BEGIN RSA PRIVATE KEY`), or PKCS#8 encrypted (`BEGIN ENCRYPTED PRIVATE
 /// KEY`, as `oci setup config` writes) with its pass-phrase.
-fn load_private_key(pem: &str, pass_phrase: Option<&str>) -> Result<RsaPrivateKey> {
+fn load_private_key(pem: &str, pass_phrase: Option<&str>) -> Result<PrivateKey> {
     if pem.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
         let Some(pass_phrase) = pass_phrase else {
             return Err(Error::engine(
                 "OCI private key is encrypted; set pass_phrase in the OCI config profile",
             ));
         };
-        return RsaPrivateKey::from_pkcs8_encrypted_pem(pem, pass_phrase).map_err(|e| {
+        return PrivateKey::from_pkcs8_encrypted_pem(pem, pass_phrase).map_err(|e| {
             Error::engine(format!(
                 "decrypt OCI private key (is the pass_phrase right?): {e}"
             ))
@@ -1065,8 +1065,8 @@ fn load_private_key(pem: &str, pass_phrase: Option<&str>) -> Result<RsaPrivateKe
              encrypted PKCS#8 key (`openssl pkcs8 -topk8 -in key.pem -out key8.pem`)",
         ));
     }
-    RsaPrivateKey::from_pkcs8_pem(pem)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
+    PrivateKey::from_pkcs8_pem(pem)
+        .or_else(|_| PrivateKey::from_pkcs1_pem(pem))
         .map_err(|e| {
             Error::engine(format!(
                 "parse OCI private key (expected a PKCS#8 or PKCS#1 PEM): {e}"
@@ -1670,7 +1670,7 @@ mod tests {
     use crate::resources::file::{FileLike, PatternFilePathMatcher};
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
-    use rsa::{RsaPrivateKey, RsaPublicKey};
+    use rsa::{PrivateKey, PublicKey};
 
     #[test]
     fn parse_ini_selects_profile_and_trims() {
@@ -1720,8 +1720,7 @@ mod tests {
     fn authorization_header_signs_and_verifies() {
         // A small key keeps the test fast; signing/verification exercise the real
         // RSA-SHA256 path used against OCI.
-        let mut rng = rand::thread_rng();
-        let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let key = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let signer = RequestSigner {
             key_id: "ocid1.tenancy/ocid1.user/aa:bb:cc".to_string(),
             signing_key: Arc::new(SigningKey::<Sha256>::new(key.clone())),
@@ -1745,7 +1744,7 @@ mod tests {
             .unwrap();
         let sig_bytes = STANDARD.decode(sig_b64).unwrap();
         let signature = Signature::try_from(sig_bytes.as_slice()).unwrap();
-        let verifying_key = VerifyingKey::<Sha256>::new(RsaPublicKey::from(&key));
+        let verifying_key = VerifyingKey::<Sha256>::new(PublicKey::from(&key));
         // The canonical string: `(request-target)` with the lower-cased method,
         // then `host` and `date`, one `name: value` per line.
         let expected = format!("(request-target): get {path}\nhost: {host}\ndate: {date}");

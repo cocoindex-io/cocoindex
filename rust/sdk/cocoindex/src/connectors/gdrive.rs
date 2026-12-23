@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use cocoindex_utils::fingerprint::Fingerprint;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::signature::{SignatureEncoding, Signer};
@@ -506,7 +506,7 @@ fn make_jwt(
     let claims_b64 = URL_SAFE_NO_PAD.encode(to_vec(&claims)?);
     let signing_input = format!("{header_b64}.{claims_b64}");
 
-    let key = RsaPrivateKey::from_pkcs8_pem(private_key_pem)
+    let key = PrivateKey::from_pkcs8_pem(private_key_pem)
         .map_err(|e| Error::engine(format!("parse service-account private key: {e}")))?;
     let signing_key = SigningKey::<Sha256>::new(key);
     let signature = signing_key
