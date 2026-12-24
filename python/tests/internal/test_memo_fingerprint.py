@@ -5,7 +5,7 @@ import enum
 import math
 import pickle
 import sys
-from typing import Any, Callable, ClassVar, cast
+from typing import Any, Callable, ClassVar, NamedTuple, cast
 
 import pytest
 
@@ -75,6 +75,10 @@ def test_namedtuple_does_not_collide_with_plain_tuple_or_other_namedtuples() -> 
     assert fingerprint_call(_dummy_fn, (_Point(1, 2),), {}, []) != fingerprint_call(
         _dummy_fn, (_Coord(1, 2),), {}, []
     )
+    # The typing.NamedTuple spelling most users write behaves the same.
+    assert memo_fingerprint(_TypedPoint(1, 2)) != memo_fingerprint((1, 2))
+    assert memo_fingerprint(_TypedPoint(1, 2)) != memo_fingerprint(_Point(1, 2))
+    assert memo_fingerprint(_TypedPoint(1, 2)) == memo_fingerprint(_TypedPoint(1, 2))
 
 
 def test_nan_is_deterministic() -> None:
@@ -1508,6 +1512,13 @@ class _IntEnum(enum.IntEnum):
 
 _NamedTuple = collections.namedtuple("_NamedTuple", ["a"])
 _Point = collections.namedtuple("_Point", ["x", "y"])
+
+
+class _TypedPoint(NamedTuple):
+    x: int
+    y: int
+
+
 _Coord = collections.namedtuple("_Coord", ["lat", "lon"])
 
 _SHARED_LIST = [1, 2]
@@ -1603,6 +1614,15 @@ def test_memo_fingerprint_of_class_objects_is_stable() -> None:
     )
     assert memo_fingerprint([schema, cycle]).as_bytes().hex() == (
         "a6716187b9dbbbcdb9a9db2a1b988de5"
+    )
+
+
+def test_memo_fingerprint_of_namedtuple_is_stable() -> None:
+    # The NamedTuple form is persisted from now on (memo entries, generated
+    # IDs), so pin one value: changing it would invalidate stored state.
+    point = collections.namedtuple("Point", ["x", "y"], module="app.models")
+    assert memo_fingerprint(point(1, 2)).as_bytes().hex() == (
+        "44c246c9925f27117d565dfbf633f2f7"
     )
 
 
