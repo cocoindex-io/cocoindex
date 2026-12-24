@@ -1788,6 +1788,15 @@ def test_sanitize_nul_preserves_dict() -> None:
     assert isinstance(result["e"], dict)
 
 
+def test_sanitize_nul_key_collision_keeps_later_value() -> None:
+    """Keys that become equal once NUL is stripped keep the later key's value,
+    as Postgres keeps the last of duplicate keys in ``jsonb`` input."""
+    sanitize = postgres._target._sanitize_nul
+    assert sanitize({"a\x00b": "first", "ab": "second"}) == {"ab": "second"}
+    assert sanitize({"ab": "first", "a\x00b": "second"}) == {"ab": "second"}
+    assert sanitize({"x": [{"a\x00b": 1, "ab": 2}]}) == {"x": [{"ab": 2}]}
+
+
 @pytest.mark.asyncio
 async def test_schema_evolution_under_full_reprocess(pg_env: _PgEnv) -> None:
     """A column type change must still be applied when the same update runs with

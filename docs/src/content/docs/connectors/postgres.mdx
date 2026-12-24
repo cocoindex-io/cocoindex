@@ -936,14 +936,11 @@ Unsigned integers map to the next signed width (`u32` to `bigint`, `u64` to `big
 
 :::note[U+0000 (NUL) in strings]
 U+0000 (NUL) is a valid Unicode codepoint, but Postgres cannot store it — neither in `text`-family columns nor inside strings in `jsonb` (the `\u0000` escape is rejected at parse time). CocoIndex automatically strips U+0000 from strings before writing to Postgres, recursively for nested strings and dict keys in `jsonb` payloads. For example, `"Hello\0World"` is written as `"HelloWorld"`.
+
+Two keys of one dict that become equal once U+0000 is stripped, such as `"a\0b"` and `"ab"`, keep only one value<Lang only="python">, the later key's</Lang>, as Postgres does for duplicate keys in `jsonb` input.
 :::
 
 <Lang only="python">
-
-If distinct dictionary keys become equal after stripping NUL (for example,
-`"a\0b"` and `"ab"`), declaring the row raises `ValueError` before writing it.
-This also applies to nested dictionaries, preventing one field from silently
-overwriting another. Rename the conflicting keys in the source data first.
 
 To override the default mapping, provide a `PgType` or `VectorSchemaProvider` via:
 
