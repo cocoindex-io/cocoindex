@@ -172,6 +172,19 @@ class CollatedNameRow:
 
 
 @dataclass
+class Address:
+    street: str
+    zip: str | None = None
+
+
+@dataclass
+class NestedRow:
+    id: str
+    address: Address
+    others: list[Address]
+
+
+@dataclass
 class NoValueRow:
     id: str
     name: str
@@ -408,6 +421,34 @@ def test_different_schema_types(
     assert len(data) == 2
     assert {"id": "1", "name": "Alice", "value": 100, "extra": "extra_data"} in data
     assert {"id": "2", "name": "Bob", "value": 200, "extra": "more_data"} in data
+
+
+def test_nested_record_is_queryable_json(
+    sqlite_db: tuple[sqlite.ManagedConnection, Path],
+) -> None:
+    managed_conn, _ = sqlite_db
+    coco_env = make_test_env(managed_conn, "test_nested_record_is_queryable_json")
+
+    async def declare() -> None:
+        table = await sqlite.mount_table_target(
+            SQLITE_DB,
+            "nested_test",
+            await sqlite.TableSchema.from_class(NestedRow, primary_key=["id"]),
+        )
+        table.declare_row(
+            row=NestedRow("1", Address("1 Main"), [Address("2 Oak", "99")])
+        )
+
+    app = coco.App(
+        coco.AppConfig(name="test_nested_record", environment=coco_env), declare
+    )
+    app.update_blocking()
+
+    with managed_conn.readonly() as conn:
+        assert conn.execute(
+            "SELECT json_extract(address, '$.street'), "
+            "json_extract(others, '$[0].zip') FROM nested_test"
+        ).fetchone() == ("1 Main", "99")
 
 
 def test_drop_table(sqlite_db: tuple[sqlite.ManagedConnection, Path]) -> None:

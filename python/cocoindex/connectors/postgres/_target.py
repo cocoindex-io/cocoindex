@@ -48,6 +48,7 @@ import numpy as np
 
 import cocoindex as coco
 from cocoindex.connectorkits import statediff, target
+from cocoindex.connectorkits._json import json_default
 from cocoindex.connectorkits.fingerprint import fingerprint_object
 from cocoindex._internal.datatype import (
     AnyType,
@@ -191,14 +192,15 @@ def _sanitize_nul(value: Any) -> Any:
     return value
 
 
-def _json_default(obj: Any) -> str:
-    """``json.dumps`` fallback that stringifies and strips NUL.
+def _json_default(obj: Any) -> Any:
+    """``json.dumps`` fallback that also strips NUL from what it returns.
 
     The pre-walk in ``_sanitize_nul`` runs before serialization and so cannot
-    see strings produced mid-stream by ``default`` (e.g., a non-JSON-native
-    object whose ``str()`` contains NUL). Stripping here closes that gap.
+    see strings produced mid-stream by ``default`` (e.g., the fields of a
+    nested record, or a non-JSON-native object whose ``str()`` contains NUL).
+    Stripping here closes that gap.
     """
-    return _strip_nul(str(obj))
+    return _sanitize_nul(json_default(obj))
 
 
 def _json_encoder(value: Any) -> str:

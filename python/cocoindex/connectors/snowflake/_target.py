@@ -43,6 +43,7 @@ from cocoindex._internal.datatype import (
 )
 from cocoindex._internal.extras import install_hint
 from cocoindex.connectorkits import statediff, target
+from cocoindex.connectorkits._json import json_default
 from cocoindex.connectorkits.fingerprint import fingerprint_object
 
 _RowKey = tuple[Any, ...]
@@ -188,7 +189,9 @@ class TableSchema(Generic[RowT]):
 
 
 def _json_encoder(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), default=json_default
+    )
 
 
 _LEAF_TYPE_MAPPINGS: dict[type, _TypeMapping] = {

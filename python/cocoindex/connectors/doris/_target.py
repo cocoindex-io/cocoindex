@@ -47,6 +47,7 @@ from typing_extensions import TypeVar
 
 import cocoindex as coco
 from cocoindex.connectorkits import statediff, target
+from cocoindex.connectorkits._json import json_default
 from cocoindex.connectorkits.fingerprint import fingerprint_object
 from cocoindex._internal.datatype import (
     AnyType,
@@ -280,7 +281,7 @@ _LEAF_TYPE_MAPPINGS: dict[type, _TypeMapping] = {
     ),
 }
 
-_JSON_MAPPING = _TypeMapping("JSON", lambda v: json.dumps(v, default=str))
+_JSON_MAPPING = _TypeMapping("JSON", lambda v: json.dumps(v, default=json_default))
 
 
 class DorisType(NamedTuple):
