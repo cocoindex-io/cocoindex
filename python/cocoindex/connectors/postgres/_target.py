@@ -176,6 +176,9 @@ def _sanitize_nul(value: Any) -> Any:
 
     ``tuple`` inputs are returned as ``tuple`` (asyncpg relies on ``tuple``
     for Postgres composite types); ``list`` inputs remain ``list``.
+
+    Keys that become equal once NUL is stripped keep the later key's value,
+    as Postgres keeps the last of duplicate keys in ``jsonb`` input.
     """
     if isinstance(value, str):
         return _strip_nul(value)
