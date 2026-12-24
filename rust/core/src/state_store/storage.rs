@@ -185,6 +185,14 @@ fn is_map_resized(err: &Error) -> bool {
 /// coordinator read guard, or taking the write guard waits on itself.
 fn adopt_resized_map(resize_guard: &tokio::sync::RwLockWriteGuard<'_, Option<Env>>) -> Result<()> {
     let env = opened_env(resize_guard)?;
+    // Another task may have adopted (or grown) the map while this one waited
+    // for the guard: remap only if a txn still can't begin.
+    if !matches!(
+        env.read_txn(),
+        Err(heed::Error::Mdb(heed::MdbError::MapResized))
+    ) {
+        return Ok(());
+    }
     // Safety: `resize_guard` is the coordinator write guard, which excludes
     // every coordinator-participating LMDB transaction in this process.
     unsafe {
@@ -1158,10 +1166,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Opens a store with a tiny map, then has another process grow the map
-    /// past it, so the next txn this process begins fails with
-    /// `MDB_MAP_RESIZED` unless it adopts the new size.
-    async fn store_grown_by_another_process() -> (AppStore, TempDir) {
+    /// Opens a store with a tiny map and creates an app store in it.
+    async fn small_store() -> (AppStore, TempDir) {
         let dir = TempDir::new().unwrap();
         let initial_map_size = align_map_size_to_page(page_size::get() * 16);
         let storage = Storage::new(&StorageSettings {
@@ -1173,7 +1179,13 @@ mod tests {
         .unwrap();
         let app_store = storage.create_app_store("app").await.unwrap();
         assert_eq!(app_store.env().info().map_size, initial_map_size);
+        (app_store, dir)
+    }
 
+    /// Runs [`grow_map_in_child_process`] on the store in `dir`, so the next
+    /// txn this process begins fails with `MDB_MAP_RESIZED` unless it adopts
+    /// the new size.
+    fn grow_in_child(dir: &TempDir) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "state_store::storage::tests::grow_map_in_child_process",
@@ -1183,12 +1195,19 @@ mod tests {
             .env(GROW_MAP_DB_PATH_ENV, dir.path())
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // A filter that matches no test also exits 0, so check that it ran.
         assert!(
-            output.status.success(),
-            "child process failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
+            output.status.success() && stdout.contains("1 passed"),
+            "child process failed: {stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// A [`small_store`] whose map another process has grown.
+    async fn store_grown_by_another_process() -> (AppStore, TempDir) {
+        let (app_store, dir) = small_store().await;
+        grow_in_child(&dir);
         (app_store, dir)
     }
 
@@ -1253,6 +1272,40 @@ mod tests {
         while let Some(item) = rx.recv().await {
             item.expect("a streaming read after another process grew the map should succeed");
         }
+        assert!(app_store.env().info().map_size >= GROWN_MAP_SIZE);
+    }
+
+    /// Adopting leaves the map alone when a task ahead in the queue for the
+    /// guard has already adopted the new size and grown the map past it.
+    #[tokio::test]
+    async fn adoption_keeps_a_map_grown_while_waiting_for_the_guard() {
+        let (app_store, _dir) = store_grown_by_another_process().await;
+        let guard = app_store.storage.inner.env.write().await;
+        adopt_resized_map(&guard).unwrap();
+        let env = opened_env(&guard).unwrap();
+        // Safety: the write guard excludes every other txn in this process.
+        unsafe { env.resize(GROWN_MAP_SIZE * 2).unwrap() };
+        adopt_resized_map(&guard).unwrap();
+        assert_eq!(env.info().map_size, GROWN_MAP_SIZE * 2);
+    }
+
+    /// Adopting the new size waits for a read txn that was already open before
+    /// the other process grew the map.
+    #[tokio::test]
+    async fn adoption_waits_for_a_reader_opened_before_the_growth() {
+        let (app_store, dir) = small_store().await;
+        let held = app_store.read_txn().await.unwrap();
+        grow_in_child(&dir);
+        let store = app_store.clone();
+        let mut read = tokio::spawn(async move { store.read_txn().await.map(|_| ()) });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut read)
+                .await
+                .is_err(),
+            "adoption ran under an open read txn"
+        );
+        drop(held);
+        read.await.unwrap().unwrap();
         assert!(app_store.env().info().map_size >= GROWN_MAP_SIZE);
     }
 
