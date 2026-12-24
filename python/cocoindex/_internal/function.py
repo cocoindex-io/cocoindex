@@ -41,6 +41,7 @@ from .batching import (
     wrap_batch_fn_sync,
 )
 from .component_ctx import (
+    ComponentContext,
     _context_var,
     _enter_component_context,
 )
@@ -168,6 +169,7 @@ class Function(Protocol[P, R_co]):
         self: Function[P0, R_co],
         env: Environment,
         path: core.StablePath,
+        /,
         *args: P0.args,
         **kwargs: P0.kwargs,
     ) -> core.ComponentProcessor[R_co]: ...
@@ -429,9 +431,13 @@ def _data_deps_decode_failed() -> DataDepValidation:
 
 
 def _probe_data_deps_sync(
-    guard: core.FnCallMemoGuard, *, where: str
+    guard: core.FnCallMemoGuard,
+    processor_ctx: core.ComponentProcessorContext,
+    *,
+    where: str,
 ) -> DataDepValidation | None:
-    """Decode and validate a hit entry's stored data dependencies.
+    """Decode and validate a hit entry's stored data dependencies, against the
+    verdicts of ``processor_ctx``'s operation.
 
     ``None`` when the entry recorded none. A decode failure (kind gone, stored
     key or state no longer deserializes) is a logged miss and calls no
@@ -444,12 +450,17 @@ def _probe_data_deps_sync(
     if decoded is None:
         return _data_deps_decode_failed()
     return validate_data_deps_sync(
-        decoded, running_loop_error_msg=_SYNC_RUNNING_LOOP_ERROR_MSG
+        decoded,
+        processor_ctx.data_dep_verdicts,
+        running_loop_error_msg=_SYNC_RUNNING_LOOP_ERROR_MSG,
     )
 
 
 async def _probe_data_deps_async(
-    guard: core.FnCallMemoGuard, *, where: str
+    guard: core.FnCallMemoGuard,
+    processor_ctx: core.ComponentProcessorContext,
+    *,
+    where: str,
 ) -> DataDepValidation | None:
     """Async variant of :func:`_probe_data_deps_sync`."""
     stored = guard.cached_data_deps
@@ -458,23 +469,25 @@ async def _probe_data_deps_async(
     decoded = decode_stored_data_deps(stored, where=where)
     if decoded is None:
         return _data_deps_decode_failed()
-    return await validate_data_deps_async(decoded)
+    return await validate_data_deps_async(decoded, processor_ctx.data_dep_verdicts)
 
 
 async def _validate_component_data_deps(
     validated: StateMethodsResult,
     data_deps_stored: list[StoredDataDep] | None,
+    comp_ctx: core.ComponentProcessorContext,
     *,
     where: str,
 ) -> StateMethodsResult:
     """Fold a component entry's stored data dependencies into the state
-    validation result: decode phase, then validators (see ``data_dep``)."""
+    validation result: decode phase, then validators, against the verdicts of
+    ``comp_ctx``'s operation (see ``data_dep``)."""
     if not data_deps_stored:
         return validated
     decoded = decode_stored_data_deps(data_deps_stored, where=where)
     if decoded is None:
         return validated._replace(can_reuse=False)
-    dd = await validate_data_deps_async(decoded)
+    dd = await validate_data_deps_async(decoded, comp_ctx.data_dep_verdicts)
     return validated._replace(
         can_reuse=validated.can_reuse and dd.can_reuse,
         states_changed=validated.states_changed or dd.states_changed,
@@ -564,6 +577,7 @@ def _make_component_state_handling(
                 return await _validate_component_data_deps(
                     validated,
                     data_deps_stored,
+                    comp_ctx,
                     where=f"component {path.to_string()}",
                 )
             # Cache miss: look up the eager initial states for the context fps
@@ -984,7 +998,7 @@ class SyncFunction(Function[P, R_co]):
             return self
         return _BoundSyncMethod(self, instance)  # type: ignore[arg-type]
 
-    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R_co:
+    def __call__(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
         _deadline_checkpoint()
         # In subprocess, execute the raw function directly (no memo)
         if _in_subprocess():
@@ -1022,7 +1036,7 @@ class SyncFunction(Function[P, R_co]):
         if self._logic_fp is not None:
             fn_ctx.add_fn_logic_dep(self._logic_fp)
         try:
-            if self._memo:
+            if self._memo and not parent_ctx._in_batch_body:
                 state_methods: list[StateFnEntry] = []
                 memo_args: tuple[Any, ...] = args  # type: ignore[assignment]
                 memo_kwargs: dict[str, Any] = kwargs  # type: ignore[assignment]
@@ -1074,7 +1088,9 @@ class SyncFunction(Function[P, R_co]):
                         # validated only when the states still allow a reuse.
                         data_deps = (
                             _probe_data_deps_sync(
-                                guard, where=_data_dep_where(self._fn)
+                                guard,
+                                parent_ctx._core_processor_ctx,
+                                where=_data_dep_where(self._fn),
                             )
                             if use_cache
                             else None
@@ -1146,7 +1162,7 @@ class SyncFunction(Function[P, R_co]):
         finally:
             parent_ctx._core_fn_call_ctx.join_child(fn_ctx)
 
-    async def as_async(self, *args: P.args, **kwargs: P.kwargs) -> R_co:
+    async def as_async(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
         """Call this sync function wrapped in async (runs via asyncio.to_thread)."""
         return await asyncio.to_thread(self, *args, **kwargs)
 
@@ -1154,6 +1170,7 @@ class SyncFunction(Function[P, R_co]):
         self: SyncFunction[P0, R_co],
         env: Environment,
         path: core.StablePath,
+        /,
         *args: P0.args,
         **kwargs: P0.kwargs,
     ) -> core.ComponentProcessor[R_co]:
@@ -1222,11 +1239,11 @@ class _BoundSyncMethod(Generic[SelfT]):
     def __reduce__(self) -> tuple[Any, ...]:
         return _BoundSyncMethod, (self._func, self._instance)
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
         return self._func(self._instance, *args, **kwargs)
 
     def _core_processor(
-        self, env: Environment, path: core.StablePath, *args: Any, **kwargs: Any
+        self, env: Environment, path: core.StablePath, /, *args: Any, **kwargs: Any
     ) -> core.ComponentProcessor[Any]:
         return self._func._core_processor(env, path, self._instance, *args, **kwargs)
 
@@ -1242,7 +1259,7 @@ class _BoundSyncMethod(Generic[SelfT]):
             env, path, (self._instance, *args), kwargs, deadline_context
         )
 
-    async def as_async(self, *args: Any, **kwargs: Any) -> Any:
+    async def as_async(self, /, *args: Any, **kwargs: Any) -> Any:
         """Call this bound sync method wrapped in async (runs via asyncio.to_thread)."""
         return await asyncio.to_thread(self, *args, **kwargs)
 
@@ -1311,11 +1328,11 @@ class _BoundAsyncMethod(Generic[SelfT]):
             pickle.dumps(self._instance, protocol=pickle.HIGHEST_PROTOCOL),
         )
 
-    async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    async def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
         return await self._func(self._instance, *args, **kwargs)
 
     def _core_processor(
-        self, env: Environment, path: core.StablePath, *args: Any, **kwargs: Any
+        self, env: Environment, path: core.StablePath, /, *args: Any, **kwargs: Any
     ) -> core.ComponentProcessor[Any]:
         return self._func._core_processor(env, path, self._instance, *args, **kwargs)
 
@@ -1331,14 +1348,14 @@ class _BoundAsyncMethod(Generic[SelfT]):
             env, path, (self._instance, *args), kwargs, deadline_context
         )
 
-    async def as_async(self, *args: Any, **kwargs: Any) -> Any:
+    async def as_async(self, /, *args: Any, **kwargs: Any) -> Any:
         """Call this bound async method (same as __call__)."""
         return await self(*args, **kwargs)
 
-    async def _execute_orig_async_fn(self, *args: Any, **kwargs: Any) -> Any:
+    async def _execute_orig_async_fn(self, /, *args: Any, **kwargs: Any) -> Any:
         return await self._func._execute_orig_async_fn(self._instance, *args, **kwargs)
 
-    def _execute_orig_sync_fn(self, *args: Any, **kwargs: Any) -> Any:
+    def _execute_orig_sync_fn(self, /, *args: Any, **kwargs: Any) -> Any:
         return self._func._execute_orig_sync_fn(self._instance, *args, **kwargs)
 
     @staticmethod
@@ -1356,7 +1373,7 @@ class _BoundAsyncMethod(Generic[SelfT]):
 class _BatcherSlot(Generic[R]):
     """A batcher plus a count of in-flight calls currently sharing it.
 
-    A batcher is kept in `_batchers` only while at least one call is in flight,
+    A batcher is kept in its `_BatcherGroup` only while at least one call is in flight,
     so concurrent calls with the same key batch together. Once the last call
     drains (see `_release_batcher`), the slot is removed. This keeps idle
     batchers from accumulating, and — since the key embeds `id(self_obj)` —
@@ -1372,6 +1389,64 @@ class _BatcherSlot(Generic[R]):
     def __init__(self, batcher: core.Batcher[Any, R]) -> None:
         self.batcher = batcher
         self.in_flight = 0
+
+
+class _BatcherGroup:
+    """The batchers of one function/self/extra-arguments key, one per
+    environment, and the queue they share."""
+
+    __slots__ = ("queue", "by_env")
+
+    queue: core.BatchQueue
+    # Keyed by `id()` of the environment the calls are made in, ``None`` for
+    # calls made outside any component.
+    by_env: dict[int | None, _BatcherSlot[Any]]
+
+    def __init__(self, queue: core.BatchQueue) -> None:
+        self.queue = queue
+        self.by_env = {}
+
+
+class _BatchCall(NamedTuple):
+    """One call submitted to a batcher: its item, and the context of the
+    component it was made in (``None`` outside any component). The calls one
+    batcher takes were all made in components of one environment, or all
+    outside any component."""
+
+    caller_ctx: ComponentContext | None
+    item: Any
+
+
+@contextlib.contextmanager
+def _batch_body_frame(
+    calls: list[_BatchCall], *, propagate_children_fn_logic: bool
+) -> Iterator[list[Any]]:
+    """Run a batched body for ``calls`` under a frame of its own; yields their
+    items.
+
+    The batcher runs the body in a task of its own, outside every caller's
+    component, where a ``@coco.fn`` it calls would run untracked and
+    ``coco.use_context()`` would raise. The body serves calls from many
+    components, so it acts on none of them: it runs under a frame of its own,
+    which stands in for the frame of each call (``propagate_children_fn_logic``
+    is the function's own flag) and is joined into each of them as its body's.
+    """
+    items = [call.item for call in calls]
+    caller_ctx = calls[0].caller_ctx
+    if caller_ctx is None:
+        yield items
+        return
+    body_fn_ctx = core.FnCallContext(
+        propagate_children_fn_logic=propagate_children_fn_logic
+    )
+    tok = _context_var.set(caller_ctx._for_batch_body(body_fn_ctx))
+    try:
+        yield items
+    finally:
+        _context_var.reset(tok)
+        for call in calls:
+            assert call.caller_ctx is not None
+            call.caller_ctx._core_fn_call_ctx.join_body_shared(body_fn_ctx)
 
 
 class AsyncFunction(Function[P, R_co]):
@@ -1414,7 +1489,7 @@ class AsyncFunction(Function[P, R_co]):
     _return_deserializer: DeserializeFn | None
     _return_deserializer_lock: threading.Lock
 
-    _batchers: dict[object, _BatcherSlot[R_co]]
+    _batchers: dict[object, _BatcherGroup]
     _batchers_lock: threading.Lock
 
     def __init__(
@@ -1556,11 +1631,11 @@ class AsyncFunction(Function[P, R_co]):
             return self
         return _BoundAsyncMethod(self, instance)  # type: ignore[arg-type]
 
-    async def as_async(self, *args: P.args, **kwargs: P.kwargs) -> R_co:
+    async def as_async(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
         """Call this async function (same as __call__)."""
         return await self(*args, **kwargs)
 
-    async def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R_co:
+    async def __call__(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
         """Core implementation."""
         _deadline_checkpoint()
 
@@ -1578,7 +1653,7 @@ class AsyncFunction(Function[P, R_co]):
             memo_states_for_resolve: list[Any] | None = None
             recollect: tuple[int, ...] = ()
             context_states_for_resolve: dict[core.Fingerprint, list[Any]] | None = None
-            if self._memo and parent_ctx is not None:
+            if self._memo and parent_ctx is not None and not parent_ctx._in_batch_body:
                 env = parent_ctx._env
                 async_memo_args: tuple[Any, ...] = args  # type: ignore[assignment]
                 async_memo_kwargs: dict[str, Any] = kwargs  # type: ignore[assignment]
@@ -1623,7 +1698,9 @@ class AsyncFunction(Function[P, R_co]):
                     # validated only when the states still allow a reuse.
                     data_deps = (
                         await _probe_data_deps_async(
-                            guard, where=_data_dep_where(self._any_fn)
+                            guard,
+                            parent_ctx._core_processor_ctx,
+                            where=_data_dep_where(self._any_fn),
                         )
                         if use_cache
                         else None
@@ -1711,6 +1788,7 @@ class AsyncFunction(Function[P, R_co]):
     async def _execute(
         self,
         async_ctx: core.AsyncContext,
+        /,
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> R_co:
@@ -1731,24 +1809,39 @@ class AsyncFunction(Function[P, R_co]):
             self_obj = None
             actual_args = args
 
-        # Parse args based on mode
-        if self._batching:
-            if len(actual_args) < 1:
-                raise ValueError("Expected at least one input argument")
-            input_val = actual_args[0]
-            extra_args = tuple(actual_args[1:])
-            extra_kwargs = dict(kwargs)
-        else:
-            # Runner-only mode: wrap (args, kwargs) as single input
-            input_val = (actual_args, kwargs)
-            extra_args = ()
-            extra_kwargs = {}
+        if not self._batching:
+            # A runner's body serves one call, so it runs in this call's task, as
+            # the body of a function without a runner does.
+            runner = self._runner
+            assert runner is not None
+            bound_fn_obj = self.__get__(self_obj)
+            if self._orig_async_fn is not None:
+                result = await runner.run(
+                    bound_fn_obj._execute_orig_async_fn, *actual_args, **kwargs
+                )
+            else:
+                result = await runner.run_sync_fn(
+                    bound_fn_obj._execute_orig_sync_fn, *actual_args, **kwargs
+                )
+            _deadline_checkpoint()
+            return result  # type: ignore[no-any-return]
 
+        if len(actual_args) < 1:
+            raise ValueError("Expected at least one input argument")
+        input_val = actual_args[0]
+        extra_args = tuple(actual_args[1:])
+        extra_kwargs = dict(kwargs)
+
+        caller_ctx = _context_var.get(None)
         batcher_key, batcher = self._acquire_batcher(
-            async_ctx, self_obj, extra_args, extra_kwargs
+            async_ctx,
+            caller_ctx._env if caller_ctx is not None else None,
+            self_obj,
+            extra_args,
+            extra_kwargs,
         )
         try:
-            result = await batcher.run(input_val)
+            result = await batcher.run(_BatchCall(caller_ctx, input_val))
             _deadline_checkpoint()
         finally:
             self._release_batcher(batcher_key)
@@ -1760,11 +1853,11 @@ class AsyncFunction(Function[P, R_co]):
             raise result.error
         return result
 
-    async def _execute_orig_async_fn(self, *args: Any, **kwargs: Any) -> Any:
+    async def _execute_orig_async_fn(self, /, *args: Any, **kwargs: Any) -> Any:
         assert self._orig_async_fn is not None
         return await self._orig_async_fn(*args, **kwargs)
 
-    def _execute_orig_sync_fn(self, *args: Any, **kwargs: Any) -> Any:
+    def _execute_orig_sync_fn(self, /, *args: Any, **kwargs: Any) -> Any:
         assert self._orig_sync_fn is not None
         return self._orig_sync_fn(*args, **kwargs)
 
@@ -1776,7 +1869,7 @@ class AsyncFunction(Function[P, R_co]):
     ) -> AnyCallable[[list[Any]], list[R_co]]:
         """Create the batch execution function.
 
-        Always returns an async function (or sync for Batcher.new_sync).
+        Returns an async function, or a sync one for Batcher.new_sync.
         Handles both sync and async underlying functions.
         """
         if extra_kwargs is None:
@@ -1790,22 +1883,15 @@ class AsyncFunction(Function[P, R_co]):
                 if self._orig_async_fn is not None
                 else (bound_fn_obj._execute_orig_sync_fn, self._runner.run_sync_fn)
             )
-            if self._batching:
 
-                async def runner_batch_fn_async(inputs: list[Any]) -> list[R_co]:
-                    return await runner_run(  # type: ignore[no-any-return]
-                        batch_callable, inputs, *extra_args, **extra_kwargs
-                    )
-            else:
-
-                async def runner_batch_fn_async(inputs: list[Any]) -> list[R_co]:
-                    args, kwargs = inputs[0]
-                    return [await runner_run(batch_callable, *args, **kwargs)]  # type: ignore[arg-type]
+            async def runner_batch_fn_async(inputs: list[Any]) -> list[R_co]:
+                return await runner_run(  # type: ignore[no-any-return]
+                    batch_callable, inputs, *extra_args, **extra_kwargs
+                )
 
             return runner_batch_fn_async
 
         # No runner - use local closures (no pickling needed)
-        assert self._batching, "No runner and no batching"
 
         # User function is a batch function: list[T] -> list[R]
         if self_obj is None:
@@ -1841,13 +1927,13 @@ class AsyncFunction(Function[P, R_co]):
         """Whether this function uses batching or runner."""
         return self._batching or self._runner is not None
 
-    def _get_batcher_key(
+    def _get_batcher_group_key(
         self,
         self_obj: Any,
         extra_args: tuple[Any, ...],
         extra_kwargs: tuple[tuple[str, Any], ...],
     ) -> object:
-        """Key for batcher lookup (different from queue_id)."""
+        """Key of the `_BatcherGroup` for ``self_obj`` and these extra arguments."""
         if self_obj is not None:
             return (id(self._any_fn), id(self_obj), extra_args, extra_kwargs)
         else:
@@ -1856,12 +1942,20 @@ class AsyncFunction(Function[P, R_co]):
     def _acquire_batcher(
         self,
         async_ctx: core.AsyncContext,
+        env: Environment | None,
         self_obj: Any,
         extra_args: tuple[Any, ...] = (),
         extra_kwargs: dict[str, Any] | None = None,
-    ) -> tuple[object, core.Batcher[Any, R_co]]:
+    ) -> tuple[tuple[object, int | None], core.Batcher[Any, R_co]]:
         """Get or create the batcher for this function/self combination, and
-        mark one more in-flight call against it.
+        mark one more in-flight call against it. Only a batched function has
+        batchers.
+
+        ``env`` is the environment of the component the call is made in
+        (``None`` outside any component). A call shares a batch only with calls
+        made in components of the same environment, or, made outside any
+        component, only with other such calls: a batched body reads context
+        values from its calls' environment.
 
         The caller MUST pair this with `_release_batcher(batcher_key)` once its
         `batcher.run()` completes, so the batcher is dropped when idle.
@@ -1869,24 +1963,53 @@ class AsyncFunction(Function[P, R_co]):
         if extra_kwargs is None:
             extra_kwargs = {}
         extra_kwargs_key = tuple(sorted(extra_kwargs.items()))
-        batcher_key = self._get_batcher_key(self_obj, extra_args, extra_kwargs_key)
+        group_key = self._get_batcher_group_key(self_obj, extra_args, extra_kwargs_key)
+        env_id = id(env) if env is not None else None
         with self._batchers_lock:
-            slot = self._batchers.get(batcher_key, None)
+            group = self._batchers.get(group_key)
+            slot = group.by_env.get(env_id) if group is not None else None
             if slot is None:
-                slot = _BatcherSlot(
-                    self._create_batcher(async_ctx, self_obj, extra_args, extra_kwargs)
+                if group is not None:
+                    queue = group.queue
+                elif self._runner is not None:
+                    # Share the runner's queue, so the batches of every function
+                    # on the runner aggregate and run one after another.
+                    #
+                    # Known limitation: this serializes batches through the
+                    # shared queue, so concurrent batches cannot use multiple
+                    # GPUs. Fixing this requires a queue design that allows
+                    # partial batches to run in parallel — a trade-off between
+                    # batch size (GPU utilization) and parallelism (latency).
+                    # Tracked as future work.
+                    queue = self._runner.get_queue()
+                else:
+                    # The batchers of every environment share this queue, so
+                    # `max_in_flight` bounds the function's batches wherever
+                    # its calls come from.
+                    queue = core.BatchQueue()
+                batcher = self._create_batcher(
+                    async_ctx, queue, self_obj, extra_args, extra_kwargs
                 )
-                self._batchers[batcher_key] = slot
+                # Stored only once the batcher exists, so a failure above
+                # leaves nothing behind.
+                if group is None:
+                    group = self._batchers[group_key] = _BatcherGroup(queue)
+                slot = group.by_env[env_id] = _BatcherSlot(batcher)
             slot.in_flight += 1
-            return batcher_key, slot.batcher
+            return (group_key, env_id), slot.batcher
 
-    def _release_batcher(self, batcher_key: object) -> None:
-        """Mark one in-flight call done; drop the batcher once it goes idle."""
+    def _release_batcher(self, batcher_key: tuple[object, int | None]) -> None:
+        """Mark one in-flight call done; drop the batcher once it goes idle,
+        and its group once it holds no batcher."""
+        group_key, env_id = batcher_key
         with self._batchers_lock:
-            slot = self._batchers[batcher_key]
+            group = self._batchers[group_key]
+            slot = group.by_env[env_id]
             slot.in_flight -= 1
             if slot.in_flight == 0:
-                del self._batchers[batcher_key]
+                del group.by_env[env_id]
+                if not group.by_env:
+                    del self._batchers[group_key]
 
     def _resolve_rate_limiter(self, self_obj: Any) -> core.RateLimiter | None:
         """The limiter this batcher's batches take a token from: the one given
@@ -1907,6 +2030,7 @@ class AsyncFunction(Function[P, R_co]):
     def _create_batcher(
         self,
         async_ctx: core.AsyncContext,
+        queue: core.BatchQueue,
         self_obj: Any,
         extra_args: tuple[Any, ...],
         extra_kwargs: dict[str, Any],
@@ -1914,51 +2038,45 @@ class AsyncFunction(Function[P, R_co]):
         batch_runner_fn = self._create_batch_runner_fn(
             self_obj, extra_args, extra_kwargs
         )
-
-        # Batching mode: share the runner's queue so multiple calls aggregate
-        # into batches. Runner-only mode: use a fresh per-function queue — the
-        # GPUPool handles concurrency, the shared serialization queue would
-        # prevent multi-GPU parallelism.
-        #
-        # Known limitation: batching + runner still serializes batches through
-        # the shared queue, so concurrent batches cannot use multiple GPUs.
-        # Fixing this requires a queue design that allows partial batches to
-        # run in parallel — a trade-off between batch size (GPU utilization)
-        # and parallelism (latency). Tracked as future work.
-        if self._batching and self._runner is not None:
-            queue = self._runner.get_queue()
-        else:
-            queue = core.BatchQueue()
-
-        # When runner is specified without batching, use max_batch_size=1
-        # to process items individually.
         options = core.BatchingOptions(
-            max_batch_size=self._max_batch_size if self._batching else 1,
-            max_in_flight=self._max_in_flight if self._batching else None,
+            max_batch_size=self._max_batch_size,
+            max_in_flight=self._max_in_flight,
             rate_limiter=self._resolve_rate_limiter(self_obj),
         )
-        # Honor RetryWithSmallerBatch raised by the batch body: split the
-        # batch and retry the halves. Only meaningful in batching mode
-        # (runner-only batches always have exactly one item).
-        if self._batching:
-            if inspect.iscoroutinefunction(batch_runner_fn):
-                batch_runner_fn = wrap_batch_fn_async(batch_runner_fn)
-            else:
-                batch_runner_fn = wrap_batch_fn_sync(batch_runner_fn)  # type: ignore[arg-type]
+        propagate = self._logic_tracking == "full"
+        # RetryWithSmallerBatch raised by the body splits the batch and retries
+        # the halves, each under a frame joined into its own calls only. The
+        # failed attempt's frame is still joined into every call it served, so
+        # what it read can only invalidate more, never less.
         if inspect.iscoroutinefunction(batch_runner_fn):
-            return core.Batcher.new_async(queue, options, batch_runner_fn, async_ctx)
-        else:
-            return core.Batcher.new_sync(
-                queue,
-                options,
-                batch_runner_fn,  # type: ignore[arg-type]
-                async_ctx,
+            async_body = batch_runner_fn
+
+            async def run_async(calls: list[_BatchCall]) -> list[Any]:
+                with _batch_body_frame(
+                    calls, propagate_children_fn_logic=propagate
+                ) as items:
+                    return await async_body(items)  # type: ignore[no-any-return]
+
+            return core.Batcher.new_async(
+                queue, options, wrap_batch_fn_async(run_async), async_ctx
             )
+        sync_body = batch_runner_fn
+
+        def run_sync(calls: list[_BatchCall]) -> list[Any]:
+            with _batch_body_frame(
+                calls, propagate_children_fn_logic=propagate
+            ) as items:
+                return sync_body(items)  # type: ignore[return-value]
+
+        return core.Batcher.new_sync(
+            queue, options, wrap_batch_fn_sync(run_sync), async_ctx
+        )
 
     def _core_processor(
         self,
         env: Environment,
         path: core.StablePath,
+        /,
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> core.ComponentProcessor[R_co]:
@@ -2245,7 +2363,8 @@ class _FunctionDecorator:
                 string or model identifier. The value is canonicalized via the
                 memoization-key pipeline (see
                 :doc:`/advanced_topics/memoization_keys` for the full contract,
-                including ``__coco_memo_key__()`` and registered key functions)
+                including ``__coco_memo_key__()``, registered memo key functions,
+                stable type IDs, and built-in handling)
                 and folded into the function's logic fingerprint; when the
                 canonical form changes, memoized results are invalidated and
                 the change propagates to callers according to ``logic_tracking``

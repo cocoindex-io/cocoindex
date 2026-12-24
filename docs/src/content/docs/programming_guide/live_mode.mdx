@@ -24,7 +24,7 @@ Two things are needed for live mode to work: the app must be **enabled** to stay
 
 <Lang only="python">Pass `live=True` when updating the app:</Lang><Lang only="rust">Set `live: true` in the `UpdateOptions` of the update:</Lang>
 
-{/* Rust: examples/rust/kafka_consume/src/main.rs, rust/sdk/cocoindex/tests/fs_live.rs */}
+{/* Rust: examples/rust/kafka_consume/src/main.rs, rust/sdk/cocoindex/tests/it/fs_live.rs */}
 <LangTabs>
 <Fragment slot="python">
 
@@ -81,6 +81,8 @@ cocoindex update -L
 </LangTabs>
 
 <Lang only="python">
+
+Ctrl+C stops a live update run by `cocoindex update -L` or `app.update_blocking(live=True)`; the latter then raises `KeyboardInterrupt`.
 
 The `live` flag propagates top-down through the component tree — both `coco.mount()` and `coco.use_mount()` inherit `live` from the parent, so children are live when the app is live.
 
@@ -167,7 +169,7 @@ When the source isn't change-aware but you still want fresh data (say, polling a
 
 </Lang>
 
-{/* Rust: rust/sdk/cocoindex/tests/live_component.rs (`ctx.auto_refresh`), verified against rust/sdk/cocoindex/src/ctx.rs */}
+{/* Rust: rust/sdk/cocoindex/tests/it/live_component.rs (`ctx.auto_refresh`), verified against rust/sdk/cocoindex/src/ctx.rs */}
 <LangTabs>
 <Fragment slot="python">
 
@@ -244,7 +246,7 @@ ctx.mount_each_live(&"entries", lm.clone(), process_entry).await?; // consumer s
 
 ### `localfs` — file watching with `LiveMapView`
 
-The [`localfs`](../connectors/localfs) connector supports live mode via <Lang only="python">`walk_dir(..., live=True)`, which watches for file system changes using `watchfiles`</Lang><Lang only="rust">`walk_dir(..).live()`, which watches for file system changes</Lang>:
+The [`localfs`](../connectors/localfs) connector supports live mode via <Lang only="python">`walk_dir(..., live=True)`, which watches for file system changes using `watchdog`</Lang><Lang only="rust">`walk_dir(..).live()`, which watches for file system changes</Lang>:
 
 {/* Rust: examples/rust/text_embedding/src/main.rs */}
 <LangTabs>
@@ -263,6 +265,8 @@ async def app_main(sourcedir: pathlib.Path, outdir: pathlib.Path) -> None:
 app = coco.App(coco.AppConfig(name="FilesTransform"), app_main, sourcedir=..., outdir=...)
 app.update_blocking(live=True)
 ```
+
+A change to a file runs `process_file` again for that file alone, without waiting for other files. Changes are debounced per file: a file is processed once it has gone 100 milliseconds without a change, so a burst of writes leads to one run. The `debounce` and `debounce_max_wait` options of [`walk_dir`](../connectors/localfs#live-file-watching) change that.
 
 </Fragment>
 <Fragment slot="rust">

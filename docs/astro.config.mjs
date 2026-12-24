@@ -67,6 +67,8 @@ export default defineConfig({
   // GitHub Actions vars (see .github/workflows/_docs_release.yml) and
   // are matched by the same names in docs/.env locally. The Algolia
   // search-only API key is public by design; it's safe to inline.
+  // `COCOINDEX_DOCS_SEARCH_PANEL_URL` comes the same way: the address of
+  // the site search panel's script, which every page then holds.
   vite: {
     envPrefix: ['VITE_', 'PUBLIC_', 'COCOINDEX_'],
   },

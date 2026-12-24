@@ -28,8 +28,9 @@ const MAP_SIZE_GROWTH_FACTOR: usize = 2;
 /// Sync sibling of [`Storage::read_txn`]'s `MDB_READERS_FULL` retry,
 /// for use inside `spawn_blocking` where the async retry helper isn't
 /// reachable. Same two-phase policy, with the same timings. Caller must already hold a coordinator
-/// read guard before opening the LMDB read transaction.
-fn open_read_txn_on_env_with_retry(env: &Env) -> Result<heed::RoTxn<'_, heed::WithoutTls>> {
+/// read guard before opening the LMDB read transaction, and keep it until the
+/// transaction is dropped.
+fn open_read_txn_on_env_with_retry(env: &Env) -> Result<heed::RoTxn<'static, heed::WithoutTls>> {
     use std::time::{Duration, Instant};
 
     const INITIAL_BACKOFF: Duration = READ_TXN_RETRY_PHASE1.initial_backoff;
@@ -43,7 +44,7 @@ fn open_read_txn_on_env_with_retry(env: &Env) -> Result<heed::RoTxn<'_, heed::Wi
     let phase1_start = Instant::now();
     let mut backoff = INITIAL_BACKOFF;
     loop {
-        match env.read_txn() {
+        match env.clone().static_read_txn() {
             Ok(txn) => return Ok(txn),
             Err(heed::Error::Mdb(heed::MdbError::ReadersFull)) => {
                 if phase1_start.elapsed() >= PHASE1_TIMEOUT {
@@ -64,7 +65,7 @@ fn open_read_txn_on_env_with_retry(env: &Env) -> Result<heed::RoTxn<'_, heed::Wi
     }
     backoff = INITIAL_BACKOFF;
     loop {
-        match env.read_txn() {
+        match env.clone().static_read_txn() {
             Ok(txn) => return Ok(txn),
             Err(heed::Error::Mdb(heed::MdbError::ReadersFull)) => {
                 warn!("LMDB readers still full after clearing stale readers, retrying");
@@ -165,6 +166,37 @@ fn is_map_full(err: &Error) -> bool {
     false
 }
 
+/// Returns `true` if `err` is an LMDB `MDB_MAP_RESIZED` error: another
+/// process grew the map beyond this env's map size.
+fn is_map_resized(err: &Error) -> bool {
+    let inner = err.without_contexts();
+    if let Error::Internal(anyhow_err) = inner {
+        return matches!(
+            anyhow_err.downcast_ref::<heed::Error>(),
+            Some(heed::Error::Mdb(heed::MdbError::MapResized))
+        );
+    }
+    false
+}
+
+/// Adopts the map size another process set, after a txn begin failed with
+/// `MDB_MAP_RESIZED`. `Env::resize(0)` makes LMDB take the size recorded in
+/// the env, as its docs describe for this case. The caller must not hold a
+/// coordinator read guard, or taking the write guard waits on itself.
+fn adopt_resized_map(resize_guard: &tokio::sync::RwLockWriteGuard<'_, Option<Env>>) -> Result<()> {
+    let env = opened_env(resize_guard)?;
+    // Safety: `resize_guard` is the coordinator write guard, which excludes
+    // every coordinator-participating LMDB transaction in this process.
+    unsafe {
+        env.resize(0)?;
+    }
+    warn!(
+        "LMDB map grown by another process, adopted its size of {} bytes",
+        env.info().map_size
+    );
+    Ok(())
+}
+
 /// When a `MDB_MAP_FULL` error occurs (either from a put inside a body or
 /// from the final commit), the write txn and its coordinator read guard are
 /// dropped, the coordinator write guard is acquired, the map size is doubled
@@ -245,12 +277,16 @@ impl TxnRunner {
     }
 
     /// Runs `bodies` in one write txn, resizing the map and running them all
-    /// again on `MDB_MAP_FULL`.
+    /// again on `MDB_MAP_FULL`, or adopting the map size another process set
+    /// and running them again on `MDB_MAP_RESIZED`.
     async fn run_with_resize_retry(&self, bodies: &[TxnBody]) -> Result<TxnPass> {
         loop {
             match self.try_run_once(bodies).await {
                 Err(e) if is_map_full(&e) => {
                     self.resize_on_map_full().await?;
+                }
+                Err(e) if is_map_resized(&e) => {
+                    adopt_resized_map(&self.env.write().await)?;
                 }
                 result => return result,
             }
@@ -556,65 +592,100 @@ impl Storage {
 
     /// Open a fresh LMDB read transaction, reading through `overlay` when
     /// given, with `MDB_READERS_FULL` retry (two-phase: short retry → clear
-    /// stale readers → retry indefinitely).
+    /// stale readers → retry indefinitely), and on `MDB_MAP_RESIZED`, adopting
+    /// the map size another process set and opening it again.
     ///
     /// The returned [`ReadTxn`] holds a coordinator read guard until it is
     /// dropped, so callers must not keep it open longer than needed.
     pub(crate) async fn read_txn(&self, overlay: Option<&Overlay>) -> Result<ReadTxn> {
-        let guard = self.inner.env.clone().read_owned().await;
-        let env = opened_env(&guard)?;
-        let try_open = || async {
-            match env.clone().static_read_txn() {
-                Ok(txn) => cocoindex_utils::retryable::Ok(txn),
-                Err(heed::Error::Mdb(heed::MdbError::ReadersFull)) => {
-                    warn!("LMDB readers full, retrying");
-                    Err(cocoindex_utils::retryable::Error::retryable(
-                        internal_error!("LMDB readers full"),
-                    ))
+        loop {
+            let guard = self.inner.env.clone().read_owned().await;
+            let env = opened_env(&guard)?;
+            let try_open = || async {
+                match env.clone().static_read_txn() {
+                    Ok(txn) => cocoindex_utils::retryable::Ok(txn),
+                    Err(heed::Error::Mdb(heed::MdbError::ReadersFull)) => {
+                        warn!("LMDB readers full, retrying");
+                        Err(cocoindex_utils::retryable::Error::retryable(
+                            internal_error!("LMDB readers full"),
+                        ))
+                    }
+                    Err(e) => Err(cocoindex_utils::retryable::Error::not_retryable(e)),
                 }
-                Err(e) => Err(cocoindex_utils::retryable::Error::not_retryable(e)),
-            }
-        };
+            };
 
-        // Phase 1: short timeout for transient concurrency.
-        let txn = match cocoindex_utils::retryable::run(&try_open, &READ_TXN_RETRY_PHASE1).await {
-            Ok(txn) => txn,
-            Err(e) if !e.is_retryable => return Err(e.into()),
-            Err(_) => {
-                let cleared = env.clear_stale_readers()?;
-                if cleared > 0 {
-                    warn!("Cleared {cleared} stale LMDB readers");
+            // Phase 1: short timeout for transient concurrency.
+            let opened =
+                match cocoindex_utils::retryable::run(&try_open, &READ_TXN_RETRY_PHASE1).await {
+                    Ok(txn) => Ok(txn),
+                    Err(e) if !e.is_retryable => Err(e.into()),
+                    Err(_) => {
+                        let cleared = env.clear_stale_readers()?;
+                        if cleared > 0 {
+                            warn!("Cleared {cleared} stale LMDB readers");
+                        }
+                        cocoindex_utils::retryable::run(&try_open, &READ_TXN_RETRY_PHASE2)
+                            .await
+                            .map_err(Into::<Error>::into)
+                    }
+                };
+            match opened {
+                Ok(txn) => return Ok(ReadTxn::new(guard, txn, overlay)),
+                Err(e) if is_map_resized(&e) => {
+                    drop(guard);
+                    adopt_resized_map(&self.inner.env.write().await)?;
                 }
-                cocoindex_utils::retryable::run(&try_open, &READ_TXN_RETRY_PHASE2)
-                    .await
-                    .map_err(Into::<Error>::into)?
+                Err(e) => return Err(e),
             }
-        };
-        Ok(ReadTxn::new(guard, txn, overlay))
+        }
+    }
+
+    /// Runs `f` on the env under a coordinator read guard. On
+    /// `MDB_MAP_RESIZED`, drops the guard, adopts the map size another
+    /// process set, and runs `f` again, so `f` must end every txn it begins
+    /// before returning and be safe to rerun.
+    async fn with_env_adopting_resized_map<T>(&self, f: impl Fn(&Env) -> Result<T>) -> Result<T> {
+        loop {
+            let env_guard = self.inner.env.read().await;
+            match f(opened_env(&env_guard)?) {
+                Err(e) if is_map_resized(&e) => {
+                    drop(env_guard);
+                    adopt_resized_map(&self.inner.env.write().await)?;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Create the per-app sub-database and wrap it in an `AppStore`.
     pub async fn create_app_store(&self, app_name: &str) -> Result<AppStore> {
-        let env_guard = self.inner.env.read().await;
-        let env = opened_env(&env_guard)?;
-        let mut wtxn = env.write_txn()?;
-        let db = env.create_database(&mut wtxn, Some(app_name))?;
-        wtxn.commit()?;
+        let db = self
+            .with_env_adopting_resized_map(|env| {
+                let mut wtxn = env.write_txn()?;
+                let db = env.create_database(&mut wtxn, Some(app_name))?;
+                wtxn.commit()?;
+                Ok(db)
+            })
+            .await?;
         Ok(AppStore::new(Db::new(db, app_name), self.clone()))
     }
 
     /// Open the per-app sub-database by name, or `None` if it doesn't exist.
     /// Opens an internal read transaction for the lookup.
     pub async fn open_app_store_by_name(&self, app_name: &str) -> Result<Option<AppStore>> {
-        let env_guard = self.inner.env.read().await;
-        let env = opened_env(&env_guard)?;
-        let rtxn = env.read_txn()?;
-        let db: Option<Database> = env.open_database(&rtxn, Some(app_name))?;
-        // The dbi handle opened in a read txn only becomes usable by other
-        // transactions after this txn commits; dropping (aborting) it instead
-        // leaves the handle invalid and later reads fail with EINVAL when the
-        // sub-database was created by another process.
-        rtxn.commit()?;
+        let db = self
+            .with_env_adopting_resized_map(|env| {
+                let rtxn = env.read_txn()?;
+                let db: Option<Database> = env.open_database(&rtxn, Some(app_name))?;
+                // The dbi handle opened in a read txn only becomes usable by
+                // other transactions after this txn commits; dropping
+                // (aborting) it instead leaves the handle invalid and later
+                // reads fail with EINVAL when the sub-database was created by
+                // another process.
+                rtxn.commit()?;
+                Ok(db)
+            })
+            .await?;
         Ok(db.map(|db| AppStore::new(Db::new(db, app_name), self.clone())))
     }
 
@@ -629,21 +700,22 @@ impl Storage {
     /// later writes through the stale handle would land there.
     /// Idempotent: dropping a non-existent app is a no-op.
     pub async fn drop_app(&self, app_name: &str) -> Result<()> {
-        let env_guard = self.inner.env.read().await;
-        let env = opened_env(&env_guard)?;
-        let rtxn = env.read_txn()?;
-        let db =
-            env.open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(app_name))?;
-        // See `open_app_store_by_name`: commit so the dbi handle stays
-        // valid for the write txn below.
-        rtxn.commit()?;
-        let Some(db) = db else {
-            return Ok(());
-        };
-        let mut wtxn = env.write_txn()?;
-        db.clear(&mut wtxn)?;
-        wtxn.commit()?;
-        Ok(())
+        self.with_env_adopting_resized_map(|env| {
+            let rtxn = env.read_txn()?;
+            let db =
+                env.open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(app_name))?;
+            // See `open_app_store_by_name`: commit so the dbi handle stays
+            // valid for the write txn below.
+            rtxn.commit()?;
+            let Some(db) = db else {
+                return Ok(());
+            };
+            let mut wtxn = env.write_txn()?;
+            db.clear(&mut wtxn)?;
+            wtxn.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// Run `f` with `app_store`'s `(db, txn, sender)` on a
@@ -675,10 +747,24 @@ impl Storage {
         let env_slot = self.inner.env.clone();
         tokio::task::spawn_blocking(move || {
             let result: Result<()> = (|| {
-                let env_guard = env_slot.blocking_read();
-                let txn = open_read_txn_on_env_with_retry(opened_env(&env_guard)?)?;
+                let (env_guard, txn) = loop {
+                    let env_guard = env_slot.blocking_read();
+                    match open_read_txn_on_env_with_retry(opened_env(&env_guard)?) {
+                        Ok(txn) => break (env_guard, txn),
+                        Err(e) if is_map_resized(&e) => {
+                            drop(env_guard);
+                            adopt_resized_map(&env_slot.blocking_write())?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
                 let db = app_store.db().raw();
-                f(&db, &txn, &tx)
+                let result = f(&db, &txn, &tx);
+                // The txn owns a clone of the env, so it must end before the
+                // guard that keeps a resize or close from running under it.
+                drop(txn);
+                drop(env_guard);
+                result
             })();
             if let Err(err) = result {
                 let _ = tx.blocking_send(Err(err));
@@ -779,24 +865,25 @@ impl Storage {
     /// List every non-empty named app sub-store in this storage environment.
     /// The "unnamed database" is LMDB's catalog of named sub-databases.
     pub async fn list_app_names(&self) -> Result<Vec<String>> {
-        let env_guard = self.inner.env.read().await;
-        let db_env = opened_env(&env_guard)?;
-        let rtxn = db_env.read_txn()?;
-        let unnamed: heed::Database<heed::types::Str, heed::types::DecodeIgnore> = db_env
-            .open_database(&rtxn, None)?
-            .expect("the unnamed database always exists");
+        self.with_env_adopting_resized_map(|db_env| {
+            let rtxn = db_env.read_txn()?;
+            let unnamed: heed::Database<heed::types::Str, heed::types::DecodeIgnore> = db_env
+                .open_database(&rtxn, None)?
+                .expect("the unnamed database always exists");
 
-        let mut names = Vec::new();
-        for result in unnamed.iter(&rtxn)? {
-            let (name, ()) = result?;
-            if let Ok(Some(db)) =
-                db_env.open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(name))
-                && db.first(&rtxn)?.is_some()
-            {
-                names.push(name.to_string());
+            let mut names = Vec::new();
+            for result in unnamed.iter(&rtxn)? {
+                let (name, ()) = result?;
+                if let Ok(Some(db)) = db_env
+                    .open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(name))
+                    && db.first(&rtxn)?.is_some()
+                {
+                    names.push(name.to_string());
+                }
             }
-        }
-        Ok(names)
+            Ok(names)
+        })
+        .await
     }
 }
 
@@ -1024,6 +1111,149 @@ mod tests {
                 "{key} payload should match what was written"
             );
         }
+    }
+
+    /// Tells [`grow_map_in_child_process`] which store to grow.
+    const GROW_MAP_DB_PATH_ENV: &str = "COCOINDEX_TEST_GROW_MAP_DB_PATH";
+    /// The map size the child process opens the store with: far past the
+    /// parent's, and room for what the child writes.
+    const GROWN_MAP_SIZE: usize = 4 * 1024 * 1024;
+    const GROWN_KEY: &[u8] = b"grown_0000";
+
+    /// Child half of the `*_adopts_map_grown_by_another_process` tests: run in
+    /// a process of its own (LMDB forbids opening one env twice in a process)
+    /// with [`GROW_MAP_DB_PATH_ENV`] set, it opens that store with a map of
+    /// [`GROWN_MAP_SIZE`] and writes past the parent's map. Does nothing
+    /// otherwise.
+    #[tokio::test]
+    async fn grow_map_in_child_process() {
+        let Ok(db_path) = std::env::var(GROW_MAP_DB_PATH_ENV) else {
+            return;
+        };
+        let storage = Storage::new(&StorageSettings {
+            db_path: db_path.into(),
+            lmdb_max_dbs: 8,
+            lmdb_map_size: GROWN_MAP_SIZE,
+        })
+        .await
+        .unwrap();
+        let app_store = storage
+            .open_app_store_by_name("app")
+            .await
+            .unwrap()
+            .unwrap();
+        let db = app_store.db().clone();
+        storage
+            .run_txn(move |wtxn| {
+                let db = db.clone();
+                Box::pin(async move {
+                    let payload = vec![0xEF_u8; 16 * 1024];
+                    for i in 0..64 {
+                        wtxn.put(&db, format!("grown_{i:04}").as_bytes(), &payload)?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Opens a store with a tiny map, then has another process grow the map
+    /// past it, so the next txn this process begins fails with
+    /// `MDB_MAP_RESIZED` unless it adopts the new size.
+    async fn store_grown_by_another_process() -> (AppStore, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let initial_map_size = align_map_size_to_page(page_size::get() * 16);
+        let storage = Storage::new(&StorageSettings {
+            db_path: dir.path().to_path_buf(),
+            lmdb_max_dbs: 8,
+            lmdb_map_size: initial_map_size,
+        })
+        .await
+        .unwrap();
+        let app_store = storage.create_app_store("app").await.unwrap();
+        assert_eq!(app_store.env().info().map_size, initial_map_size);
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "state_store::storage::tests::grow_map_in_child_process",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(GROW_MAP_DB_PATH_ENV, dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child process failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (app_store, dir)
+    }
+
+    /// Regression test for #2876: a write after another process grew the map
+    /// adopts the new size and commits, instead of failing with
+    /// `MDB_MAP_RESIZED`.
+    #[tokio::test]
+    async fn run_txn_adopts_map_grown_by_another_process() {
+        let (app_store, _dir) = store_grown_by_another_process().await;
+        let store_in_txn = app_store.clone();
+        app_store
+            .run_txn(move |wtxn| {
+                let store = store_in_txn.clone();
+                Box::pin(async move { wtxn.put(store.db(), b"after_growth", b"") })
+            })
+            .await
+            .expect("a write after another process grew the map should succeed");
+        assert!(app_store.env().info().map_size >= GROWN_MAP_SIZE);
+
+        let rtxn = app_store.read_txn().await.unwrap();
+        assert!(rtxn.get(app_store.db(), GROWN_KEY).unwrap().is_some());
+        assert!(rtxn.get(app_store.db(), b"after_growth").unwrap().is_some());
+    }
+
+    /// A read after another process grew the map adopts the new size and sees
+    /// that process's writes.
+    #[tokio::test]
+    async fn read_txn_adopts_map_grown_by_another_process() {
+        let (app_store, _dir) = store_grown_by_another_process().await;
+        let rtxn = app_store
+            .read_txn()
+            .await
+            .expect("a read after another process grew the map should succeed");
+        assert!(rtxn.get(app_store.db(), GROWN_KEY).unwrap().is_some());
+        drop(rtxn);
+        assert!(app_store.env().info().map_size >= GROWN_MAP_SIZE);
+    }
+
+    /// `Storage`'s own txns adopt the new size too: here a write txn, from
+    /// `create_app_store` (what constructing an `App` runs).
+    #[tokio::test]
+    async fn create_app_store_adopts_map_grown_by_another_process() {
+        let (app_store, _dir) = store_grown_by_another_process().await;
+        app_store
+            .storage
+            .create_app_store("other")
+            .await
+            .expect("creating an app store after another process grew the map should succeed");
+        assert!(app_store.env().info().map_size >= GROWN_MAP_SIZE);
+        assert_eq!(
+            app_store.storage.list_app_names().await.unwrap(),
+            vec!["app".to_string()]
+        );
+    }
+
+    /// The streaming read on a blocking thread adopts the new size too.
+    #[tokio::test]
+    async fn stable_path_iter_adopts_map_grown_by_another_process() {
+        let (app_store, _dir) = store_grown_by_another_process().await;
+        let storage = app_store.storage.clone();
+        let mut rx = storage.spawn_stable_path_iter(app_store.clone()).await;
+        while let Some(item) = rx.recv().await {
+            item.expect("a streaming read after another process grew the map should succeed");
+        }
+        assert!(app_store.env().info().map_size >= GROWN_MAP_SIZE);
     }
 
     /// Verifies the coordinator blocks `Env::resize` until every guarded read

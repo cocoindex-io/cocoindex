@@ -8,7 +8,7 @@ use crate::{
     },
     prelude::*,
     runtime::{PyAsyncContext, PyCallback, build_on_error},
-    stable_path::PyStablePath,
+    stable_path::{PyStableKey, PyStablePath},
     value::PyStoredValue,
 };
 
@@ -143,7 +143,7 @@ impl ComponentProcessor<PyEngineProfile> for PyComponentProcessor {
         // All are `None` on cache miss, all non-None on cache hit.
         let py_comp_ctx = PyComponentProcessorContext(comp_ctx.clone());
         let (py_positional, py_context, py_data_deps): (Py<PyAny>, Py<PyAny>, Py<PyAny>) =
-            Python::attach(|py| -> Result<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+            py_attach(|py| -> Result<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
                 match stored_states {
                     Some(payload) => {
                         let positional_list = pyo3::types::PyList::new(
@@ -176,7 +176,7 @@ impl ComponentProcessor<PyEngineProfile> for PyComponentProcessor {
 
         Ok(futures::future::Either::Right(async move {
             let result = fut.await?;
-            Python::attach(|py| -> PyResult<_> {
+            py_attach(|py| -> PyResult<_> {
                 // Handler returns a flat tuple starting with
                 // (new_positional, new_context_dict, can_reuse, states_changed,
                 // new_data_deps); see `StateMethodsResult` in function.py.
@@ -224,6 +224,41 @@ pub fn use_mount_async<'py>(
             .into_py_result()?;
         Ok(PyComponentMountRunHandle(Some(handle)))
     })
+}
+
+/// Whether the update's selector leaves out a mount at `stable_path`, so that
+/// the caller prepares nothing for it. See `ComponentProcessorContext::skips_mount`.
+#[pyfunction]
+pub fn skips_mount(
+    stable_path: PyStablePath,
+    comp_ctx: PyComponentProcessorContext,
+    fn_ctx: &PyFnCallContext,
+) -> PyResult<bool> {
+    comp_ctx
+        .0
+        .skips_mount(&fn_ctx.0, &stable_path.0)
+        .into_py_result()
+}
+
+/// The item keys a `mount_each` at `stable_path` can run: `None` for every
+/// key. See `ComponentProcessorContext::mount_each_keys`.
+#[pyfunction]
+pub fn mount_each_keys(
+    py: Python<'_>,
+    stable_path: PyStablePath,
+    comp_ctx: PyComponentProcessorContext,
+    fn_ctx: &PyFnCallContext,
+) -> PyResult<Option<Vec<Py<PyAny>>>> {
+    comp_ctx
+        .0
+        .mount_each_keys(&fn_ctx.0, &stable_path.0)
+        .into_py_result()?
+        .map(|keys| {
+            keys.into_iter()
+                .map(|key| PyStableKey(key).into_pyobject(py).map(|b| b.unbind()))
+                .collect()
+        })
+        .transpose()
 }
 
 #[pyfunction]

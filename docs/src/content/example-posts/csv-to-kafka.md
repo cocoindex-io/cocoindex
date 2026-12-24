@@ -157,7 +157,7 @@ app = coco.App(coco.AppConfig(name="CsvToKafka"), app_main)
 Two things to notice:
 
 1. `mount_kafka_topic_target(...)` resolves the producer from the context key and hands back a target handle. The topic itself is **user-managed** — CocoIndex never creates or deletes topics, it just produces into one you already own.
-2. `localfs.walk_dir(..., live=True)` makes the [filesystem source](/docs/connectors/localfs/) a [live source](/docs/programming_guide/live_mode/): it scans once, then keeps watching `./data` (via [`watchfiles`](https://github.com/samuelcolvin/watchfiles)) and pushes incremental updates downstream. [`mount_each`](/docs/programming_guide/app/) runs one `process_csv` component per file.
+2. `localfs.walk_dir(..., live=True)` makes the [filesystem source](/docs/connectors/localfs/) a [live source](/docs/programming_guide/live_mode/): it scans once, then keeps watching `./data` (via [`watchdog`](https://github.com/gorakhargosh/watchdog)) and pushes incremental updates downstream. [`mount_each`](/docs/programming_guide/app/) runs one `process_csv` component per file.
 
 That's the whole pipeline — one file, ~60 lines.
 

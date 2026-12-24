@@ -37,7 +37,7 @@ The module is compiled with the `neo4j` Cargo feature of the `cocoindex` crate.
 This connector requires additional dependencies. Install with:
 
 ```bash
-pip install cocoindex[neo4j]
+pip install "cocoindex[neo4j]"
 ```
 
 </Lang>
@@ -171,6 +171,31 @@ let app = Environment::builder()
 </LangTabs>
 
 Different context keys with different database names produce fully separate target-state trees — changes to one never spill into the other.
+
+<Lang only="python">
+
+## Running Cypher queries
+
+Reuse the same factory for reads and graph algorithms: `await factory.acquire()` returns a graph handle with `query(cypher, params=None)`. Each call opens a session in the factory's database, consumes the result into a list of dictionaries, and closes the session before returning. The connection-pooled driver is shared with the targets; do not create a second driver for retrieval.
+
+For example, using `KG_DB` from the lifespan above:
+
+```python
+@coco.fn
+async def outgoing_neighbors(node_id: str) -> list[dict[str, object]]:
+    graph = await coco.use_context(KG_DB).acquire()
+    return await graph.query(
+        "MATCH (n:Entity {id: $node_id})-[r]->(neighbor) "
+        "RETURN type(r) AS relationship, neighbor.id AS neighbor_id",
+        {"node_id": node_id},
+    )
+```
+
+Pass values in the parameter dictionary, not by interpolating them into Cypher. Queries return all rows in memory, so use Cypher filters and `LIMIT` for large graphs.
+
+When a query depends on target writes from a mounted component, wait for that component's `handle.ready()` before querying. `await coco.mount(...)` alone dispatches the component and returns its handle; it does not wait for its target states to be synced. The query helper does not track changes to database contents for memo invalidation, so keep graph reads out of memoized code: don't memoize the read, as in the example, or any function or component that calls it. On a memo hit the caller's body doesn't run, so a read inside it doesn't run either (see [cache-hit semantics](../programming_guide/function#cache-hit-semantics)). Direct Cypher writes are not declared target states and therefore do not receive CocoIndex's incremental reconciliation or cleanup.
+
+</Lang>
 
 ## As target
 
@@ -466,7 +491,7 @@ An edge id names one edge. When the endpoints of an edge with an explicit id cha
 
 Declares a vector index on a column of a node table. Vector indexes are an [attachment](../advanced_topics/custom_target_connector#implementing-attachment-providers) to a <Lang only="python">`NodeTarget`</Lang><Lang only="rust">`TableTarget`</Lang>:
 
-{/* Rust: rust/sdk/cocoindex/src/cypher_graph.rs (graph_target_api! macro); usage in rust/sdk/cocoindex/tests/graph_target.rs */}
+{/* Rust: rust/sdk/cocoindex/src/cypher_graph.rs (graph_target_api! macro); usage in rust/sdk/cocoindex/tests/it/graph_target.rs */}
 <LangTabs>
 <Fragment slot="python">
 
@@ -552,7 +577,7 @@ Build a `TableSchema` from a row struct:
 
 </Lang>
 
-{/* Rust: rust/sdk/cocoindex/src/cypher_graph.rs (TableSchema::from_row doc example); usage in rust/sdk/cocoindex/tests/graph_target.rs */}
+{/* Rust: rust/sdk/cocoindex/src/cypher_graph.rs (TableSchema::from_row doc example); usage in rust/sdk/cocoindex/tests/it/graph_target.rs */}
 <LangTabs>
 <Fragment slot="python">
 
@@ -608,7 +633,7 @@ let schema = cocoindex::connectors::neo4j::TableSchema::from_row::<Person>("id")
 
 To override the type of one column, put a `#[coco(..)]` attribute on the field (see [Column type overrides](#column-type-overrides)), or call `with_column_type` on the derived schema:
 
-{/* Rust: rust/sdk/cocoindex/tests/graph_target.rs (from_row_takes_column_type_overrides) */}
+{/* Rust: rust/sdk/cocoindex/tests/it/graph_target.rs (from_row_takes_column_type_overrides) */}
 ```rust
 let schema = TableSchema::from_row::<Row>("id")?.with_column_type("location", "POINT")?;
 ```
@@ -698,7 +723,7 @@ Override the default mapping for a single column with a `#[coco(..)]` field attr
 
 </Lang>
 
-{/* Rust: rust/sdk/cocoindex/tests/graph_target.rs (from_row_matches_explicit_schema) */}
+{/* Rust: rust/sdk/cocoindex/tests/it/graph_target.rs (from_row_matches_explicit_schema) */}
 <LangTabs>
 <Fragment slot="python">
 
@@ -760,7 +785,7 @@ Mark a vector field `#[coco(vector)]` (or `#[coco(vector = N)]`). The property i
 
 Build a `TableSchema` directly from <Lang only="python">a dict of</Lang> column definitions when the row type is dynamic:
 
-{/* Rust: rust/sdk/cocoindex/tests/graph_target.rs (from_row_matches_explicit_schema) */}
+{/* Rust: rust/sdk/cocoindex/tests/it/graph_target.rs (from_row_matches_explicit_schema) */}
 <LangTabs>
 <Fragment slot="python">
 

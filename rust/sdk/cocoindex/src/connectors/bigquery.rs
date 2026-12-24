@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use cocoindex_utils::fingerprint::Fingerprint;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::signature::{SignatureEncoding, Signer};
@@ -605,7 +605,7 @@ fn make_jwt(
     let header_b64 = URL_SAFE_NO_PAD.encode(to_vec(&header)?);
     let claims_b64 = URL_SAFE_NO_PAD.encode(to_vec(&claims)?);
     let signing_input = format!("{header_b64}.{claims_b64}");
-    let key = RsaPrivateKey::from_pkcs8_pem(private_key_pem)
+    let key = PrivateKey::from_pkcs8_pem(private_key_pem)
         .map_err(|e| Error::engine(format!("parse service-account private key: {e}")))?;
     let signing_key = SigningKey::<Sha256>::new(key);
     let signature = signing_key
@@ -2212,7 +2212,7 @@ mod tests {
     #[test]
     fn jwt_has_three_parts() {
         use rsa::pkcs8::{EncodePrivateKey, LineEnding};
-        let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let key = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
         let jwt = make_jwt("svc@example.iam", &pem, DEFAULT_TOKEN_URI, 1_700_000_000).unwrap();
         let parts: Vec<&str> = jwt.split('.').collect();

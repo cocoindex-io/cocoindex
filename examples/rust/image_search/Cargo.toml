@@ -9,6 +9,7 @@ edition = "2024"
 cocoindex = { path = "../../../rust/sdk/cocoindex", features = [
     "qdrant",
     "fastembed",
+    "fs_live",
 ] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

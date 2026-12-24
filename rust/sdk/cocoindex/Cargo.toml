@@ -132,11 +132,11 @@ google_drive = [
 oci_object_storage = [
     "dep:reqwest",
     "dep:rsa",
-    "dep:pkcs8",
+    "rsa/pkcs5",
     "dep:sha1",
     "dep:sha2",
     "dep:base64",
-    "dep:rand",
+    "dep:getrandom",
     "chrono",
     "chrono/clock",
 ]
@@ -280,19 +280,20 @@ aws-sdk-s3 = { version = "1", optional = true, default-features = false, feature
     "rt-tokio",
 ] }
 # Google Drive source: HTTP (native-tls = macOS Security.framework, no cmake)
-# + pure-Rust RS256 JWT signing for service-account auth.
+# + pure-Rust RS256 JWT signing for service-account auth. RS256 is PKCS#1 v1.5,
+# which rsa gates behind `pkcs1v15`; its default `getrandom` feature blinds the
+# private-key operation with the OS RNG.
 reqwest = { version = "0.12", features = ["json"], optional = true }
-rsa = { version = "0.9", features = ["sha2", "pem"], optional = true }
-sha2 = { version = "0.10", optional = true }
-# OCI: pass-phrase-protected PKCS#8 keys (`encryption` on the pkcs8 crate rsa
-# uses), the SHA-1 certificate fingerprint of a federation request, and the
-# session key pair of an instance principal.
-pkcs8 = { version = "0.10", features = ["encryption", "pem"], optional = true }
-sha1 = { version = "0.10", optional = true }
-rand = { version = "0.8", optional = true }
+rsa = { version = "0.10", features = ["pkcs1v15"], optional = true }
+sha2 = { version = "0.11", optional = true }
+# OCI: the SHA-1 certificate fingerprint of a federation request, and the OS
+# RNG behind the session key pair of an instance principal (pass-phrase-protected
+# PKCS#8 keys come from rsa's `pkcs5` feature).
+sha1 = { version = "0.11", optional = true }
+getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
 base64 = { version = "0.22", optional = true }
 # Azure Blob Storage source: Shared Key signing and the List Blobs XML body.
-hmac = { version = "0.12", optional = true }
+hmac = { version = "0.13", optional = true }
 quick-xml = { version = "0.42", optional = true, features = ["serialize"] }
 # Zvec target (safe bindings to the zvec C API).
 zvec-rust = { version = "0.8", optional = true }
@@ -325,15 +326,15 @@ rskafka = { version = "0.6", default-features = false }
 wiremock = "0.6"
 # The Azure Blob source test signs requests itself (Shared Key), to check the
 # connector's signature in its fake Blob service and to load Azurite.
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 base64 = "0.22"
 httpdate = "1"
 reqwest = "0.12"
-# Generate an ephemeral RSA key for the OCI signing unit test.
+# Seeded pseudo-random inputs for the fuzz tests.
 rand = "0.8"
-# The OCI test writes a pass-phrase-protected key.
-pkcs8 = { version = "0.10", features = ["encryption", "pem"] }
+# The OS RNG behind the OCI and BigQuery tests' ephemeral RSA keys.
+getrandom = { version = "0.4", features = ["sys_rng"] }
 
 [[bench]]
 name = "sdk_microbench"
@@ -353,28 +354,13 @@ required-features = ["bench-support"]
 name = "entity_resolution"
 harness = false
 
-# These tests build their environment with `cocoindex::testing`, so they need
-# the `testing` feature; without it Cargo skips them instead of failing to
-# compile (`cargo check --all-targets` with no features). A self
-# dev-dependency would enable the feature too, but it links the crate twice
-# into its own unit tests and breaks the `linkme` registry (duplicate
+# `deadline` builds its environment with `cocoindex::testing`, so it needs the
+# `testing` feature; without it Cargo skips the test instead of failing to
+# compile (`cargo check --all-targets` with no features). The modules of
+# `tests/it` that need the feature say so themselves, with `#![cfg(...)]`. A
+# self dev-dependency would enable the feature too, but it links the crate
+# twice into its own unit tests and breaks the `linkme` registry (duplicate
 # `COCO_FN_LOGIC`).
 [[test]]
-name = "batching_runner"
-required-features = ["testing"]
-
-[[test]]
-name = "batching_edges"
-required-features = ["testing"]
-
-[[test]]
 name = "deadline"
-required-features = ["testing"]
-
-[[test]]
-name = "detailed_stats"
-required-features = ["testing"]
-
-[[test]]
-name = "mount"
 required-features = ["testing"]

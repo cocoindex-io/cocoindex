@@ -1,3 +1,4 @@
+use crate::attach::py_attach;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -44,7 +45,7 @@ impl Drop for CancelOnDropPy {
         }
         let task = self.task_ref.lock().unwrap().take();
         if let Some(task) = task {
-            Python::attach(|py| {
+            py_attach(|py| {
                 let kwargs = PyDict::new(py);
                 let result = || -> PyResult<()> {
                     // pass context so cancellation runs under the right contextvars
@@ -76,7 +77,7 @@ struct CreateTaskAndBridge {
 #[pymethods]
 impl CreateTaskAndBridge {
     fn __call__(&mut self) -> PyResult<()> {
-        Python::attach(|py| {
+        py_attach(|py| {
             let awaitable = self.awaitable.take().unwrap();
             let asyncio = py.import(pyo3::intern!(py, "asyncio"))?;
             let task =
@@ -144,7 +145,7 @@ pub fn from_py_future<'py, 'fut>(
     let fut = async move {
         match result_rx.await {
             Ok(result) => result,
-            Err(_) => Python::attach(|py| {
+            Err(_) => py_attach(|py| {
                 Err(PyErr::from_value(
                     py.import(pyo3::intern!(py, "asyncio"))?
                         .call_method0(pyo3::intern!(py, "CancelledError"))?,

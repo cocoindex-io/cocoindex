@@ -10,17 +10,24 @@
 //!   cargo run -- consume    # poll and print all messages on the topic
 //!
 //! Incrementality (two layers):
-//!   - `process_csv` is memoized, so unchanged CSV files skip parsing entirely;
+//!   - `process_csv` is memoized, so unchanged CSV files skip parsing entirely
+//!     (each file is its own processing component declaring its rows'
+//!     messages, so a removed file takes its messages with it);
 //!   - the managed `IggyTopicTarget` only *sends* a message when its value
 //!     changed since the last run. Iggy has no tombstone, so a removed row is
 //!     represented by a custom deletion value (`{"_deleted":"<key>"}`).
 //!
 //! Stream/topic are user-managed (CocoIndex never creates/drops them); `index`
 //! creates them up front as a convenience.
+//!
+//! Parallels the Python example:
+//!   - target            : `iggy::mount_iggy_topic_target` (cf. `mount_iggy_topic_target`)
+//!   - source            : `walk_dir(..).live()` + `ctx.mount_each_live` (cf. `localfs.walk_dir(live=True)` + `coco.mount_each`)
+//!   - per-file compute  : `#[cocoindex::function(memo)]` declaring its messages (cf. `@coco.fn(memo=True)`)
+//!   - declare a message : `target.declare_message(key, value)` (cf. `topic_target.declare_target_state`)
 
-use cocoindex::resources::fs::FileEntry;
-use cocoindex::connectors::iggy::{self, IggyProducer};
 use cocoindex::Environment;
+use cocoindex::connectors::iggy::{self, IggyProducer};
 
 cocoindex::context_key!(static PRODUCER: IggyProducer);
 use cocoindex::prelude::*;
@@ -45,23 +52,23 @@ fn topic_name() -> String {
     std::env::var("IGGY_TOPIC").unwrap_or_else(|_| "csv-rows".to_string())
 }
 
-/// Parse one CSV file into `(message_key, json_value)` pairs. Memoized: a file
-/// whose content is unchanged since the last run is not re-parsed.
-#[cocoindex::function]
-async fn process_csv(_ctx: &Ctx, file: FileEntry) -> Result<Vec<(String, String)>> {
-    let text = file.content_str()?;
+/// Parse one CSV file and declare one message per row (cf. Python `process_csv`).
+/// Memoized on the file: an unchanged file keeps its messages without re-parsing.
+/// The topic target is one per app, so it is not part of the memo key.
+#[cocoindex::function(memo, memo_key(target = skip))]
+async fn process_csv(ctx: &Ctx, file: &FileEntry, target: &iggy::IggyTopicTarget) -> Result<()> {
+    let text = file.read_text().await?;
     let mut reader = csv::Reader::from_reader(text.as_bytes());
     let headers = reader
         .headers()
         .map_err(|e| Error::engine(format!("csv headers: {e}")))?
         .clone();
     if headers.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut out = Vec::new();
     for record in reader.records() {
         let record = record.map_err(|e| Error::engine(format!("csv record: {e}")))?;
-        let Some(first) = record.get(0).filter(|s| !s.is_empty()) else {
+        let Some(key) = record.get(0).filter(|s| !s.is_empty()) else {
             continue;
         };
         let mut row = serde_json::Map::new();
@@ -71,11 +78,10 @@ async fn process_csv(_ctx: &Ctx, file: FileEntry) -> Result<Vec<(String, String)
                 serde_json::Value::String(field.to_string()),
             );
         }
-        let key = first.to_string();
         let value = serde_json::to_string(&row).map_err(|e| Error::engine(format!("json: {e}")))?;
-        out.push((key, value));
+        target.declare_message(ctx, key, value)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Create the (user-managed) stream + single-partition topic if they don't exist.
@@ -120,27 +126,24 @@ async fn index(producer: IggyProducer, stream: String, topic: String) -> Result<
                     partition: PARTITION,
                     // Iggy has no tombstone; emit a delete marker for removed rows.
                     deletion_value_fn: Some(Arc::new(|key: &[u8]| {
-                        format!("{{\"_deleted\":\"{}\"}}", String::from_utf8_lossy(key)).into_bytes()
+                        format!("{{\"_deleted\":\"{}\"}}", String::from_utf8_lossy(key))
+                            .into_bytes()
                     })),
                 };
                 let target =
-                    iggy::mount_iggy_topic_target(&ctx, &PRODUCER, stream, topic, options)
-                .await?;
+                    iggy::mount_iggy_topic_target(&ctx, &PRODUCER, stream, topic, options).await?;
 
-                let files = cocoindex::resources::fs::walk_items("./data", &["**/*.csv"])?;
-                println!("found {} CSV file(s)", files.len());
-
-                let per_file = use_mount_each!(files, |file| process_csv(ctx, file)).await?;
-
-                let mut declared = 0;
-                for messages in &per_file {
-                    for (key, value) in messages {
-                        target.declare_message(&ctx, key, value)?;
-                        declared += 1;
-                    }
-                }
-                println!("declared {declared} row message(s)");
-                Ok(())
+                // The source supports live watch (cf. Python `localfs.walk_dir(live=True)`).
+                let files = walk_dir("./data")
+                    .path_matcher(PatternFilePathMatcher::include(["**/*.csv"])?)
+                    .live();
+                // One processing component per file: each file's messages sync and
+                // clean up with that file (cf. Python `coco.mount_each(process_csv, files.items(), topic_target)`).
+                ctx.mount_each_live(&"process_csv", files, move |ctx, file: FileEntry| {
+                    let target = target.clone();
+                    async move { process_csv(&ctx, &file, &target).await }
+                })
+                .await
             }
         })
         .await?;

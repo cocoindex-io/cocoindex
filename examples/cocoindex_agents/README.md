@@ -26,10 +26,11 @@ root:
 ```sh
 uv run maturin develop                                   # build CocoIndex from this checkout
 uv sync --extra litellm --inexact                        # the model client
-uv pip install --no-deps -e examples/cocoindex_agents    # this package, into the same environment
+uv pip install -e examples/cocoindex_agents              # this package and its dependencies, into the same environment
 ```
 
-Keep `--inexact` on later syncs: a plain `uv sync` removes the last install.
+Keep `--inexact` on later syncs: a plain `uv sync` uninstalls what all three
+steps installed, the CocoIndex build included.
 
 The model is `openai/gpt-6.1-terra`, or the LiteLLM model named in
 `$LLM_MODEL`. Put that provider's key in the environment, for example
@@ -52,7 +53,7 @@ update report, then the answer. It keeps its state in `./.coco_db`, or in
 changed it makes no model call, and after you edit one file only that file's
 work runs again. Delete `.coco_db` to start from scratch.
 
-Two more ways to run it:
+Three more ways to run it:
 
 - **The sample flows** under `flows/` come with their data, and their runner
   adds `--stats` for cache usage and `--plan` for the plan it chose:
@@ -60,26 +61,31 @@ Two more ways to run it:
   See [`flows/README.md`](flows/README.md).
 - **A Google Drive folder** of your own, read as your account after a one-time
   sign-in: see *The `drive` flow* in [`flows/README.md`](flows/README.md).
+- **The web**: a prompt that names a topic to research makes the orchestrator
+  search (Wikipedia with no key, Tavily with `TAVILY_API_KEY`), read the
+  pages, follow the leads and write a cited report; a rerun fetches each page
+  conditionally and re-reads only what changed. See *The `research` flow*
+  in [`flows/README.md`](flows/README.md).
 
 ## Layout
 
 - `cocoindex_agents/` — the package (see DESIGN.md §9 for the module map, §8 for
   what is implemented and tested)
 - `tests/` — scripted-model tests; no API keys needed
-- `flows/` — five sample flows with their data and a runner: one per shape
-  of DESIGN.md §2, one over PDFs the model reads natively, and one over a
-  Google Drive folder read as the signed-in account; see
+- `flows/` — six sample flows with their data and a runner: one per shape
+  of DESIGN.md §2, one over PDFs the model reads natively, one over a
+  Google Drive folder read as the signed-in account, and one that researches
+  a topic on the web (`flows/research/`, with the survey behind it); see
   [`flows/README.md`](flows/README.md) for how to run them and the measured
   model calls (`--stats` for cache usage, `--plan` for the plan it chose and
   what it reused)
 
 ## Running the tests
 
-From the repository root, after `uv run maturin develop`:
+From the repository root, after the one-time setup under [Running](#running):
 
 ```sh
 uv run pytest examples/cocoindex_agents/tests
 ```
 
-The tests need no API key. They run on this repository's CocoIndex, in the
-same environment as the steps under [Running](#running).
+The tests need no API key, and no network.

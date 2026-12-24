@@ -88,6 +88,10 @@ class ComponentContext:
     _core_fn_call_ctx: core.FnCallContext
     _exception_handler_chain: ExceptionHandlerChain | None
     _in_memo_fn: bool = False
+    # The body of a batched function, which serves calls from many components:
+    # it tracks what it depends on for all of them, and acts on none of their
+    # components (see `get_context_from_ctx`).
+    _in_batch_body: bool = False
 
     def _with_fn_call_ctx(
         self, fn_call_ctx: core.FnCallContext, *, in_memo_fn: bool = False
@@ -99,6 +103,25 @@ class ComponentContext:
             fn_call_ctx,
             self._exception_handler_chain,
             in_memo_fn,
+            self._in_batch_body,
+        )
+
+    def _for_batch_body(self, fn_call_ctx: core.FnCallContext) -> ComponentContext:
+        """The context a batched function's body runs in, tracking into
+        ``fn_call_ctx``.
+
+        It carries this context's environment for context values. It also
+        carries its component, which belongs to one of the batch's callers, so
+        `get_context_from_ctx` refuses it, and the memo paths that read
+        ``_core_processor_ctx`` directly check ``_in_batch_body`` themselves.
+        """
+        return ComponentContext(
+            self._env,
+            self._core_path,
+            self._core_processor_ctx,
+            fn_call_ctx,
+            self._exception_handler_chain,
+            _in_batch_body=True,
         )
 
     def _with_extended_path(self, *parts: StableKey) -> ComponentContext:
@@ -112,6 +135,7 @@ class ComponentContext:
             self._core_processor_ctx,
             self._core_fn_call_ctx,
             self._exception_handler_chain,
+            _in_batch_body=self._in_batch_body,
         )
 
     def _with_core_processor_ctx(
@@ -125,6 +149,7 @@ class ComponentContext:
             core_processor_ctx,
             self._core_fn_call_ctx,
             self._exception_handler_chain,
+            _in_batch_body=self._in_batch_body,
         )
 
     def _with_exception_handler(self, handler: ExceptionHandler) -> ComponentContext:
@@ -134,6 +159,7 @@ class ComponentContext:
             self._core_processor_ctx,
             self._core_fn_call_ctx,
             ExceptionHandlerChain(handler=handler, base=self._exception_handler_chain),
+            _in_batch_body=self._in_batch_body,
         )
 
     def _with_exception_handler_chain(
@@ -147,6 +173,7 @@ class ComponentContext:
             self._core_fn_call_ctx,
             chain,
             self._in_memo_fn,
+            _in_batch_body=self._in_batch_body,
         )
 
     def resolve_exception_handler(
@@ -191,22 +218,25 @@ class ComponentContext:
             if node is None:
                 # No handlers registered — log directly without building
                 # the ExceptionContext metadata at all. Don't propagate.
+                self._core_processor_ctx.record_unhandled_failure()
+                # The path and processor are the mounted component's; a failed
+                # delete of one of its descendants is reported here as well.
+                path = readable_path(stable_path)
+                label = f"{path} ({processor_name})" if processor_name else path
+                message = "%s failed: %s: %s"
+                args = (label, type(exc).__name__, exc)
                 mode = display_mode()
-                if mode is not None:
-                    # A progress display lists only the first few failures of
-                    # the stats it draws, so this log is the complete record.
-                    # On a terminal a traceback per failure would push the
-                    # display off screen; in scrolling output it costs nothing.
-                    path = readable_path(str(stable_path))
-                    message = "%s failed: %s: %s"
-                    args = (path, type(exc).__name__, exc)
-                    if mode is DisplayMode.TERMINAL:
-                        _failure_logger.error(message, *args)
-                        _failure_logger.debug("traceback of %s", path, exc_info=exc)
-                    else:
-                        _failure_logger.error(message, *args, exc_info=exc)
+                # A progress display lists only the first few failures of
+                # the stats it draws, so this log is the complete record.
+                # On a terminal a traceback per failure would push the
+                # display off screen; in scrolling output it costs nothing.
+                if mode is DisplayMode.TERMINAL:
+                    _failure_logger.error(message, *args)
+                    _failure_logger.debug("traceback of %s", path, exc_info=exc)
+                elif mode is not None:
+                    _failure_logger.error(message, *args, exc_info=exc)
                 else:
-                    _logger.error("component build failed: %s", exc, exc_info=exc)
+                    _logger.error(message, *args, exc_info=exc)
                 return
 
             env_name = self._env.name
@@ -242,6 +272,7 @@ class ComponentContext:
             # raise — Rust's on_error catches it and the spawned task
             # returns Err, so `handle.ready()` raises. Handlers thus
             # control propagation: return (swallow) vs raise (propagate).
+            self._core_processor_ctx.record_unhandled_failure()
             raise current_exc
 
         return _run
@@ -396,7 +427,20 @@ def _enter_component_context(
 
 
 def get_context_from_ctx() -> ComponentContext:
-    """Get the current ComponentContext from ContextVar."""
+    """Get the current ComponentContext, to act on the current component."""
+    ctx = get_tracking_context_from_ctx()
+    if ctx._in_batch_body:
+        raise RuntimeError(
+            "This acts on a component, and the body of a batched function, which "
+            "serves calls from many components, has none to act on. Do it in the "
+            "caller, with the value the batched function returns."
+        )
+    return ctx
+
+
+def get_tracking_context_from_ctx() -> ComponentContext:
+    """Get the current ComponentContext, to track what the current call depends
+    on. Unlike `get_context_from_ctx`, also works in a batched function's body."""
     ctx_var = _context_var.get(None)
     if ctx_var is not None:
         return ctx_var
@@ -440,7 +484,7 @@ def use_context(key: ContextKey[T]) -> T:
             db = coco.use_context(PG_DB)
             ...
     """
-    ctx = get_context_from_ctx()
+    ctx = get_tracking_context_from_ctx()
     value = ctx._env.context_provider.get(key)
     if key.detect_change:
         fp = ctx._env.context_provider.get_fingerprint(key)
@@ -470,7 +514,7 @@ def get_component_context() -> ComponentContext:
                     coco.mount(...)
             executor.submit(task)
     """
-    return get_context_from_ctx()
+    return get_tracking_context_from_ctx()
 
 
 @contextlib.contextmanager

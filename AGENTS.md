@@ -13,6 +13,11 @@ This project uses [uv](https://docs.astral.sh/uv/) for Python project management
 uv run maturin develop   # Build Rust code and install Python package (required after Rust changes)
 ```
 
+On Linux arm64, Rust links through `dev/cc_with_lld.sh` (named in
+`.cargo/config.toml`), which uses `lld` when it is installed and GNU ld
+otherwise. `lld` is optional, and installing it is the developer's call:
+with it, this workspace links many times faster and in less memory.
+
 ### Testing
 
 ```bash
@@ -104,6 +109,7 @@ cocoindex/
 │   ├── code_match/             # Structural code pattern matching over tree-sitter ASTs
 │   ├── sdk/
 │   │   ├── cocoindex/          # Rust SDK (`cocoindex` crate); calls core engine APIs directly, like py/
+│   │   │   └── tests/it/       # Its integration tests: one test binary, a module per area (`main.rs` says where a new test file goes)
 │   │   └── cocoindex_macros/   # Proc macros for the Rust SDK (`#[function]`, `#[app]`, `#[lifespan]`, `#[main]`)
 │   └── cli/                    # `cocoindex` CLI for Rust projects: builds the user's crate, drives its binary (spec: dev/plans/rust-cli.md)
 │
@@ -273,7 +279,7 @@ We distinguish between **internal modules** (under packages with `_` prefix, e.g
 
 When adding a new public API (function, class, kwarg, configuration option), prefer the smallest surface that solves the concrete need in front of you. Do not pre-expose tunables, hooks, or alternatives "in case someone needs them." Adding a kwarg later is straightforward and backwards-compatible; removing or renaming one is disruptive. If a knob is currently a hardcoded constant inside the implementation, leave it there until a real use case demands it — at which point promoting it to a kwarg is mechanical. This applies equally to optional parameters, callback hooks, parser/transformer plug-points, and configuration keys.
 
-### General principles (also covered by `/review-changes`)
+### General principles
 
 - **Top-level imports.** Defer to in-function only for a real circular dependency or a heavy import that isn't always needed.
 - **Specific types over `Any`.** Use concrete types — including concrete types from third-party libraries. `Any` only when the type is truly generic and no downstream code needs to downcast it.
@@ -342,7 +348,7 @@ List every image a test's containers use in its `requires_docker(...)` marker. `
 - All LMDB writes must go through `AppStore::run_txn`, which runs persisting bodies on the single-writer batcher (`Storage::run_txn`, private to `state_store`) and a preview's bodies against a read snapshot.
 - Do not open a heed write txn directly or wrap the env in a separate mutex/semaphore — bypassing the batcher loses fsync coalescing and regresses concurrent-submit throughput by 10-100×.
 - LMDB has no savepoints. If a sub-operation needs to "abort" without failing its caller, handle it at the body level (e.g. return a sentinel result without writing). A body that returns `Err` fails only its own caller: the batcher drops its writes by aborting the txn and re-running the bodies ahead of it, so every body must be safe to re-run.
-- A preview writes nothing to the state store, and write paths do not check for a preview to achieve that: a preview run's `ComponentProcessorContext::app_store()` (inherited by every context of the operation, live components included) is an `AppStore::discarding_writes()` handle. Its bodies run one at a time, as a batch's do, on a blocking thread against a read snapshot plus an in-memory overlay of the run's own writes to its app's database instead of the write batcher, and a preview runs its commit into that handle too, so the run reads its writes back and plans exactly as an update would, and nothing reaches LMDB. The overlay keeps no function-memo value a preview writes (a later run in the same preview reads the memo the store holds, if any, and recomputes otherwise); it does keep tracking records, owner and existence rows, component memos and user states. A preview reserves ids in a range of its own, from `FIRST_ID_OF_A_RUN_THAT_PERSISTS_NOTHING`, so they never meet a persisting run's. Reach the store through that context handle; `AppContext::persisting_app_store()` (crate-private) is for deriving a root run's handle and for inspection. The one deliberate exception is `AppContext::next_id`, whose sequencer owns the app's persisting store and reserves user ids in a preview too (ids are opaque, and a gap costs nothing).
+- A preview writes nothing to the state store, and write paths do not check for a preview to achieve that: a preview run's `ComponentProcessorContext::app_store()` (inherited by every context of the operation, live components included) is an `AppStore::discarding_writes()` handle. Its bodies run one at a time, as a batch's do, on a blocking thread against a read snapshot plus an in-memory overlay of the run's own writes to its app's database instead of the write batcher, and a preview runs its commit into that handle too, the deletes of the child components it no longer mounts included, so the run reads its writes back and plans exactly as an update would, and nothing reaches LMDB. The overlay keeps no function-memo value a preview writes (a later run in the same preview reads the memo the store holds, if any, and recomputes otherwise); it does keep tracking records, owner and existence rows, component memos and user states. A preview reserves ids in a range of its own, from `FIRST_ID_OF_A_RUN_THAT_PERSISTS_NOTHING`, so they never meet a persisting run's. Reach the store through that context handle; `AppContext::persisting_app_store()` (crate-private) is for deriving a root run's handle and for inspection. The one deliberate exception is `AppContext::next_id`, whose sequencer owns the app's persisting store and reserves user ids in a preview too (ids are opaque, and a gap costs nothing).
 - An LMDB write txn must begin and end (commit or abort) on the same OS thread: the writer lock is thread-owned and LMDB ignores a failed release, so a txn that migrates between runtime workers blocks every later writer for good. heed marks `RwTxn` as `Send` regardless, so the compiler won't catch it. The batcher behind `AppStore::run_txn` runs each batch on one blocking thread for this reason; never hold a write txn across an `.await` on the multi-thread runtime.
 
 ### Sync vs Async
