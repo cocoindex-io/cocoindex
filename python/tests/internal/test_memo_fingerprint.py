@@ -1620,8 +1620,8 @@ def test_memo_fingerprint_of_class_objects_is_stable() -> None:
 def test_memo_fingerprint_of_namedtuple_is_stable() -> None:
     # The NamedTuple form is persisted from now on (memo entries, generated
     # IDs), so pin one value: changing it would invalidate stored state.
-    point = collections.namedtuple("Point", ["x", "y"], module="app.models")
-    assert memo_fingerprint(point(1, 2)).as_bytes().hex() == (
+    Point = collections.namedtuple("Point", ["x", "y"], module="app.models")
+    assert memo_fingerprint(Point(1, 2)).as_bytes().hex() == (
         "44c246c9925f27117d565dfbf633f2f7"
     )
 
