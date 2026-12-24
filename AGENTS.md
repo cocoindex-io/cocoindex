@@ -15,8 +15,8 @@ uv run maturin develop   # Build Rust code and install Python package (required 
 
 On Linux arm64, Rust links through `dev/cc_with_lld.sh` (named in
 `.cargo/config.toml`), which uses `lld` when it is installed and GNU ld
-otherwise. Install `lld` there (`sudo apt install lld`): it links this
-workspace many times faster and in less memory.
+otherwise. `lld` is optional, and installing it is the developer's call:
+with it, this workspace links many times faster and in less memory.
 
 ### Testing
 
