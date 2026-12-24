@@ -29,7 +29,7 @@ pub use db_schema::StablePathNodeType;
 pub async fn iter_stable_paths<Prof: EngineProfile>(
     app: &App<Prof>,
 ) -> impl Stream<Item = Result<StablePathInfo>> + Send + 'static + use<Prof> {
-    let app_store = app.app_ctx().app_store().clone();
+    let app_store = app.app_ctx().persisting_app_store().clone();
     let rx = app_store.spawn_stable_path_iter().await;
     receiver_to_stable_path_info_stream(rx)
 }
@@ -45,6 +45,16 @@ pub async fn iter_stable_paths_by_name<Prof: EngineProfile>(
         Some(rx) => Ok(Box::pin(receiver_to_stable_path_info_stream(rx))),
         None => Ok(Box::pin(futures::stream::empty())),
     }
+}
+
+/// Store-scoped form of [`iter_stable_paths`], for callers that opened an
+/// [`AppStore`] directly (no live environment or app).
+pub async fn iter_stable_paths_from_store(
+    store: AppStore,
+) -> impl Stream<Item = Result<StablePathInfo>> + Send + 'static {
+    let storage = store.storage.clone();
+    let rx = storage.spawn_stable_path_iter(store).await;
+    receiver_to_stable_path_info_stream(rx)
 }
 
 fn receiver_to_stable_path_info_stream(
@@ -351,43 +361,62 @@ pub struct StablePathDetail {
     pub target_state_items: Vec<TargetStateInfoItemSummary>,
 }
 
-/// Look up the node type for a path via its parent's ChildExistence entry.
+/// Look up a path's node type, or `None` if the path isn't tracked.
+///
+/// Every node — component and intermediate directory alike — is recorded as a
+/// child-existence entry under its parent, which is the authoritative source
+/// of its type. A missing entry does not by itself mean the path doesn't
+/// exist: an unmounted component loses its entry at commit time but keeps its
+/// own entries (tracking info, target-state ownership) until the delete of
+/// its target states succeeds, which may be a later run. Such a path is
+/// reported as a directory, matching the listing walk. Only a path with no
+/// entries of its own is missing. The root always exists.
 fn lookup_node_type(
     db: &heed::Database<heed::types::Bytes, heed::types::Bytes>,
     txn: &heed::RoTxn<'_, heed::WithoutTls>,
     path: &StablePath,
-) -> Result<db_schema::StablePathNodeType> {
-    if path.as_ref().is_empty() {
-        return Ok(db_schema::StablePathNodeType::Component);
-    }
+) -> Result<Option<db_schema::StablePathNodeType>> {
     let path_ref: StablePathRef<'_> = path.as_ref();
-    if let Some((parent_ref, key)) = path_ref.split_parent() {
-        let parent_owned: StablePath = parent_ref.into();
-        let cex_key = DbEntryKey::StablePath(
-            parent_owned,
-            StablePathEntryKey::ChildExistence(key.clone()),
-        )
-        .encode()?;
-        if let Some(bytes) = db.get(txn, cex_key.as_slice())? {
-            let info: ChildExistenceInfo = from_msgpack_slice(bytes)?;
-            Ok(info.node_type)
-        } else {
-            Ok(db_schema::StablePathNodeType::Directory)
-        }
-    } else {
-        Ok(db_schema::StablePathNodeType::Component)
-    }
+    let Some((parent_ref, key)) = path_ref.split_parent() else {
+        return Ok(Some(db_schema::StablePathNodeType::Component));
+    };
+    let parent_owned: StablePath = parent_ref.into();
+    let cex_key = DbEntryKey::StablePath(
+        parent_owned,
+        StablePathEntryKey::ChildExistence(key.clone()),
+    )
+    .encode()?;
+    let Some(bytes) = db.get(txn, cex_key.as_slice())? else {
+        // An unmounted component whose cleanup hasn't finished has lost its
+        // child-existence entry but keeps its own entries, and the listing
+        // walk still shows it as a directory. Only a path with no entries of
+        // its own is missing.
+        let own_prefix = DbEntryKey::StablePathPrefix(path.as_ref()).encode()?;
+        let has_entries = db
+            .prefix_iter(txn, &own_prefix)?
+            .next()
+            .transpose()?
+            .is_some();
+        return Ok(has_entries.then_some(db_schema::StablePathNodeType::Directory));
+    };
+    let info: ChildExistenceInfo = from_msgpack_slice(bytes)?;
+    Ok(Some(info.node_type))
 }
 
-/// Read the detail for a single path within an existing read transaction.
+/// Read the detail for a single path within an existing read transaction,
+/// or `None` if the path isn't tracked.
 fn read_detail_in_txn(
     db: &heed::Database<heed::types::Bytes, heed::types::Bytes>,
     txn: &heed::RoTxn<'_, heed::WithoutTls>,
     resolver: &mut TargetKeyResolver,
     path: &StablePath,
-) -> Result<StablePathDetail> {
-    let node_type = lookup_node_type(db, txn, path)?;
-    read_detail_in_txn_at(db, txn, resolver, path, node_type)
+) -> Result<Option<StablePathDetail>> {
+    let Some(node_type) = lookup_node_type(db, txn, path)? else {
+        return Ok(None);
+    };
+    Ok(Some(read_detail_in_txn_at(
+        db, txn, resolver, path, node_type,
+    )?))
 }
 
 /// Like [`read_detail_in_txn`], for callers that already know the node
@@ -442,10 +471,12 @@ pub async fn get_stable_path_detail_from_store(
     provider_keys: std::collections::HashMap<TargetStatePath, StableKey>,
     path: &StablePath,
 ) -> Result<Option<StablePathDetail>> {
-    let db = store.db();
-    let txn = store.read_txn().await?;
+    // Inspection reads the committed store.
+    let db = store.db().raw();
+    let read = store.read_txn().await?;
+    let txn = read.committed();
     let mut resolver = TargetKeyResolver::new(provider_keys);
-    Ok(Some(read_detail_in_txn(&db, &txn, &mut resolver, path)?))
+    read_detail_in_txn(&db, txn, &mut resolver, path)
 }
 
 /// Get detailed information about a single stable path from LMDB
@@ -454,7 +485,7 @@ pub async fn get_stable_path_detail<Prof: EngineProfile>(
     path: &StablePath,
 ) -> Result<Option<StablePathDetail>> {
     let seed = provider_key_seed(app.app_ctx().env());
-    get_stable_path_detail_from_store(app.app_ctx().app_store(), seed, path).await
+    get_stable_path_detail_from_store(app.app_ctx().persisting_app_store(), seed, path).await
 }
 
 pub async fn get_stable_path_detail_by_name<Prof: EngineProfile>(
@@ -498,7 +529,7 @@ pub async fn iter_stable_path_details<Prof: EngineProfile>(
     app: &App<Prof>,
 ) -> impl Stream<Item = Result<StablePathDetail>> + Send + 'static + use<Prof> {
     let seed = provider_key_seed(app.app_ctx().env());
-    spawn_stable_path_detail_iter(app.app_ctx().app_store().clone(), seed).await
+    spawn_stable_path_detail_iter(app.app_ctx().persisting_app_store().clone(), seed).await
 }
 
 /// Like [`iter_stable_path_details`], but takes an environment and an app
@@ -543,7 +574,15 @@ fn list_children_in_txn(
                 queue.push_back(child_path.clone());
             }
 
-            results.push(read_detail_in_txn(db, txn, resolver, &child_path)?);
+            // The child-existence entry already carries the node type, so
+            // read the detail directly instead of looking it up again.
+            results.push(read_detail_in_txn_at(
+                db,
+                txn,
+                resolver,
+                &child_path,
+                info.node_type,
+            )?);
         }
     }
     Ok(results)
@@ -560,7 +599,7 @@ fn list_parents_in_txn(
     let mut current: StablePathRef<'_> = path.as_ref();
     while let Some((parent_ref, _key)) = current.split_parent() {
         let parent_path: StablePath = parent_ref.into();
-        results.push(read_detail_in_txn(db, txn, resolver, &parent_path)?);
+        results.extend(read_detail_in_txn(db, txn, resolver, &parent_path)?);
         current = parent_ref;
     }
     // Reverse so parents appear root-first
@@ -568,8 +607,11 @@ fn list_parents_in_txn(
     Ok(results)
 }
 
-/// Query details for a path with optional children/parents, all in a single read txn.
-async fn query_details_from_store(
+/// Query details for a path with optional children/parents, all in a single
+/// read txn. Store-scoped so callers without a live environment (the
+/// standalone `cocoindex` CLI reading a state db) can use it; pass an empty
+/// `provider_keys` map when no provider registry is available.
+pub async fn query_stable_path_details_from_store(
     store: &AppStore,
     provider_keys: std::collections::HashMap<TargetStatePath, StableKey>,
     path: &StablePath,
@@ -577,22 +619,30 @@ async fn query_details_from_store(
     recursive: bool,
     include_parents: bool,
 ) -> Result<Vec<StablePathDetail>> {
-    let db = store.db();
-    let txn = store.read_txn().await?;
+    // Inspection reads the committed store.
+    let db = store.db().raw();
+    let read = store.read_txn().await?;
+    let txn = read.committed();
     let mut resolver = TargetKeyResolver::new(provider_keys);
+
+    // Nothing to report — and no parents or children to walk — when the
+    // requested path isn't tracked.
+    let Some(detail) = read_detail_in_txn(&db, txn, &mut resolver, path)? else {
+        return Ok(Vec::new());
+    };
 
     let mut results = Vec::new();
 
     if include_parents {
-        results.extend(list_parents_in_txn(&db, &txn, &mut resolver, path)?);
+        results.extend(list_parents_in_txn(&db, txn, &mut resolver, path)?);
     }
 
-    results.push(read_detail_in_txn(&db, &txn, &mut resolver, path)?);
+    results.push(detail);
 
     if include_children {
         results.extend(list_children_in_txn(
             &db,
-            &txn,
+            txn,
             &mut resolver,
             path,
             recursive,
@@ -610,8 +660,8 @@ pub async fn query_stable_path_details<Prof: EngineProfile>(
     recursive: bool,
     include_parents: bool,
 ) -> Result<Vec<StablePathDetail>> {
-    query_details_from_store(
-        app.app_ctx().app_store(),
+    query_stable_path_details_from_store(
+        app.app_ctx().persisting_app_store(),
         provider_key_seed(app.app_ctx().env()),
         path,
         include_children,
@@ -634,7 +684,7 @@ pub async fn query_stable_path_details_by_name<Prof: EngineProfile>(
         Some(store) => store,
         None => return Ok(Vec::new()),
     };
-    query_details_from_store(
+    query_stable_path_details_from_store(
         &store,
         provider_key_seed(env),
         path,
@@ -731,7 +781,7 @@ pub async fn iter_target_states<Prof: EngineProfile>(
     app: &App<Prof>,
 ) -> impl Stream<Item = Result<TargetStateEntry>> + Send + 'static + use<Prof> {
     let seed = provider_key_seed(app.app_ctx().env());
-    spawn_target_state_iter(app.app_ctx().app_store().clone(), seed).await
+    spawn_target_state_iter(app.app_ctx().persisting_app_store().clone(), seed).await
 }
 
 /// Like [`iter_target_states`], but takes an environment and an app name.
@@ -791,7 +841,6 @@ mod tests {
     ) {
         let store2 = store.clone();
         store
-            .storage
             .run_txn(move |wtxn| {
                 let store = store2.clone();
                 let tracking = tracking.clone();
@@ -799,6 +848,23 @@ mod tests {
                 Box::pin(async move {
                     for (path, bytes) in &tracking {
                         store.write_tracking_info_raw(wtxn, path, bytes).await?;
+                        // Register the path in the tree the same way a real
+                        // commit does (the existence upsert at the start of
+                        // each build), so it's discoverable by the stable-path
+                        // walk and by existence lookups, and so an ancestor
+                        // that is itself a component is never demoted.
+                        if let Some((parent, key)) = path.as_ref().split_parent() {
+                            store
+                                .ensure_path_node_type(
+                                    wtxn,
+                                    parent,
+                                    key,
+                                    db_schema::StablePathNodeType::Component,
+                                    // Register every ancestor up to the root.
+                                    &StablePath::root(),
+                                )
+                                .await?;
+                        }
                     }
                     for (ts_path, owner) in &owners {
                         store
@@ -815,7 +881,6 @@ mod tests {
     async fn commit_segment_names(store: &AppStore, names: Vec<(Fingerprint, StableKey)>) {
         let store2 = store.clone();
         store
-            .storage
             .run_txn(move |wtxn| {
                 let store = store2.clone();
                 let names = names.clone();
@@ -890,10 +955,11 @@ mod tests {
         let path = TargetStatePath::new(Fingerprint::from(&"root_target").unwrap(), None)
             .concat(&StableKey::Str(Arc::from("file.md")));
 
-        let db = store.db();
-        let txn = store.read_txn().await.unwrap();
+        let db = store.db().raw();
+        let read = store.read_txn().await.unwrap();
+        let txn = read.committed();
         let mut resolver = TargetKeyResolver::new(Default::default());
-        let rendered = resolver.render_path(&db, &txn, &path, None).unwrap();
+        let rendered = resolver.render_path(&db, txn, &path, None).unwrap();
 
         // Nothing is resolvable in an empty store: both segments stay fingerprints.
         assert_eq!(rendered, path.to_string());
@@ -917,8 +983,9 @@ mod tests {
         )
         .await;
 
-        let db = store.db();
-        let txn = store.read_txn().await.unwrap();
+        let db = store.db().raw();
+        let read = store.read_txn().await.unwrap();
+        let txn = read.committed();
         // Seed the root provider's key, as provider_key_seed does from the
         // live registry (root providers are never persisted).
         let seed = std::collections::HashMap::from([(
@@ -926,8 +993,53 @@ mod tests {
             StableKey::Symbol(Arc::from("my_root")),
         )]);
         let mut resolver = TargetKeyResolver::new(seed);
-        let rendered = resolver.render_path(&db, &txn, &path, None).unwrap();
+        let rendered = resolver.render_path(&db, txn, &path, None).unwrap();
         assert_eq!(rendered, "/@my_root/\"file.md\"");
+    }
+
+    /// A path that was never tracked reports "not found" instead of a
+    /// synthesized empty directory entry (issue #2297).
+    #[tokio::test]
+    async fn untracked_paths_are_reported_as_missing() {
+        let (store, _dir) = make_test_store().await;
+        let comp = comp_path("comp");
+        commit_writes(&store, vec![(comp.clone(), tracking_bytes(vec![]))], vec![]).await;
+
+        assert!(
+            get_stable_path_detail_from_store(&store, Default::default(), &comp)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let missing = comp_path("nope");
+        assert!(
+            get_stable_path_detail_from_store(&store, Default::default(), &missing)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Parents and children of a missing path aren't walked either.
+        assert!(
+            query_stable_path_details_from_store(
+                &store,
+                Default::default(),
+                &missing,
+                true,
+                true,
+                true
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        // The root always exists, even in an otherwise empty subtree.
+        assert!(
+            get_stable_path_detail_from_store(&store, Default::default(), &StablePath::root())
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// The streaming detail iterator (one txn, one shared resolver) yields
@@ -969,10 +1081,11 @@ mod tests {
                 .into_iter()
                 .collect::<Result<_>>()
                 .unwrap();
-        assert_eq!(streamed.len(), 2);
+        // The root carries its children's existence entries, so it shows up in
+        // the walk alongside the two components.
         assert_eq!(
             streamed.iter().map(|d| d.path.clone()).collect::<Vec<_>>(),
-            vec![comp_c, comp_d]
+            vec![StablePath::root(), comp_c, comp_d]
         );
 
         for detail in &streamed {
@@ -1042,10 +1155,11 @@ mod tests {
         )
         .await;
 
-        let db = store.db();
-        let txn = store.read_txn().await.unwrap();
+        let db = store.db().raw();
+        let read = store.read_txn().await.unwrap();
+        let txn = read.committed();
         let mut resolver = TargetKeyResolver::new(Default::default());
-        let rendered = resolver.render_path(&db, &txn, &idx_path, None).unwrap();
+        let rendered = resolver.render_path(&db, txn, &idx_path, None).unwrap();
         assert_eq!(rendered, "/@my_root/\"table\"/@vector_index/\"idx\"");
     }
 
@@ -1077,10 +1191,11 @@ mod tests {
         )
         .await;
 
-        let db = store.db();
-        let txn = store.read_txn().await.unwrap();
+        let db = store.db().raw();
+        let read = store.read_txn().await.unwrap();
+        let txn = read.committed();
         let mut resolver = TargetKeyResolver::new(Default::default());
-        let entries = collect_target_states(&db, &txn, &mut resolver);
+        let entries = collect_target_states(&db, txn, &mut resolver);
         assert_eq!(entries.len(), 1);
         assert!(entries[0].dangling);
         assert_eq!(entries[0].readable_path, "/@root/\"gone\"");
@@ -1108,10 +1223,11 @@ mod tests {
         )
         .await;
 
-        let db = store.db();
-        let txn = store.read_txn().await.unwrap();
+        let db = store.db().raw();
+        let read = store.read_txn().await.unwrap();
+        let txn = read.committed();
         let mut resolver = TargetKeyResolver::new(Default::default());
-        let entries = collect_target_states(&db, &txn, &mut resolver);
+        let entries = collect_target_states(&db, txn, &mut resolver);
         assert_eq!(entries.len(), 2);
         let good = entries
             .iter()
@@ -1160,17 +1276,20 @@ mod tests {
         )
         .await;
 
-        let db = store.db();
-        let txn = store.read_txn().await.unwrap();
+        let db = store.db().raw();
+        let read = store.read_txn().await.unwrap();
+        let txn = read.committed();
 
         let root_seg = root_path.to_string();
         let mut resolver = TargetKeyResolver::new(Default::default());
-        let rendered = resolver.render_path(&db, &txn, &row_path, None).unwrap();
+        let rendered = resolver.render_path(&db, txn, &row_path, None).unwrap();
         assert_eq!(rendered, format!("{root_seg}/\"table\"/13"));
 
         // Detail summary renders readable paths (with provider_id suffix).
         let mut resolver = TargetKeyResolver::new(Default::default());
-        let detail = read_detail_in_txn(&db, &txn, &mut resolver, &comp_d).unwrap();
+        let detail = read_detail_in_txn(&db, txn, &mut resolver, &comp_d)
+            .unwrap()
+            .expect("comp_d exists");
         assert_eq!(detail.target_state_items.len(), 1);
         assert_eq!(
             detail.target_state_items[0].target_state_path,
@@ -1184,7 +1303,7 @@ mod tests {
 
         // Listing returns every owner-index entry with both path forms.
         let mut resolver = TargetKeyResolver::new(Default::default());
-        let entries = collect_target_states(&db, &txn, &mut resolver);
+        let entries = collect_target_states(&db, txn, &mut resolver);
         assert_eq!(entries.len(), 2);
         // Stored (bytewise) order places a parent before its children.
         assert_eq!(entries[0].fingerprint_path, table_path.to_string());
@@ -1253,10 +1372,11 @@ mod tests {
         )
         .await;
 
-        let db = store.db();
-        let txn = store.read_txn().await.unwrap();
+        let db = store.db().raw();
+        let read = store.read_txn().await.unwrap();
+        let txn = read.committed();
         let mut resolver = TargetKeyResolver::new(Default::default());
-        let entries = collect_target_states(&db, &txn, &mut resolver);
+        let entries = collect_target_states(&db, txn, &mut resolver);
         assert_eq!(entries.len(), 2);
 
         for (path, expected_suffix) in [
@@ -1292,7 +1412,8 @@ mod tests {
             ],
         )
         .await;
-        let txn = store.read_txn().await.unwrap();
+        let read = store.read_txn().await.unwrap();
+        let txn = read.committed();
         for (key, expected) in [
             (&name_only_tuple, "/@root/[7]"),
             (&name_only_bytes, "/@root/b\"xyz\""),
@@ -1300,7 +1421,7 @@ mod tests {
             let path = root_path.concat(key);
             let mut resolver = TargetKeyResolver::new(Default::default());
             assert_eq!(
-                resolver.render_path(&db, &txn, &path, None).unwrap(),
+                resolver.render_path(&db, txn, &path, None).unwrap(),
                 expected
             );
         }

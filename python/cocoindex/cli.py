@@ -1,8 +1,11 @@
+import codecs
+import io
 import logging
 import os
 import signal
 import sys
-from typing import Any, AsyncIterator, NamedTuple
+import time
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, NamedTuple, TextIO
 import pathlib
 
 import click
@@ -12,7 +15,9 @@ from .user_app_loader import load_user_app, Error as UserAppLoaderError
 
 import asyncio
 import cocoindex as coco
-from cocoindex._internal.app import App
+from cocoindex._internal.app import App, UpdateHandle
+from cocoindex._internal import banner as _banner
+from cocoindex._internal.update_stats import DisplayMode, display_mode
 from cocoindex._internal import core as _core
 from cocoindex._internal.environment import (
     Environment,
@@ -34,10 +39,30 @@ from cocoindex.inspect import (
 )
 from cocoindex._internal.stable_path import StablePath
 
+if TYPE_CHECKING:
+    from cocoindex.connectors.google_drive._oauth import UserAccountBase
+
 
 # ---------------------------------------------------------------------------
 # Logging setup
 # ---------------------------------------------------------------------------
+
+
+def _utf8_when_piped(stream: TextIO) -> None:
+    """Write UTF-8 to `stream` when it is piped to a file or another process.
+
+    Python encodes piped output in the locale's encoding, cp1252 on most
+    Windows machines, which has no `✓`. The engine's progress display writes
+    UTF-8 to the same stream, so this keeps one encoding in it. A terminal is
+    left alone: Python writes a Windows console in UTF-16 whatever the
+    encoding, and a Unix terminal's locale is already UTF-8.
+    """
+    if (
+        isinstance(stream, io.TextIOWrapper)
+        and not stream.isatty()
+        and codecs.lookup(stream.encoding).name != "utf-8"
+    ):
+        stream.reconfigure(encoding="utf-8")
 
 
 def _setup_logging() -> None:
@@ -52,11 +77,49 @@ def _setup_logging() -> None:
         level=level,
         force=True,
     )
+    # On a terminal, show records like the progress display shows its lines:
+    # a colored mark and the message. Logs that go to a file or a CI log keep
+    # the timestamped format, and so does DEBUG, which is for diagnosing: there
+    # the time and the logger's name matter.
+    if level != "DEBUG" and sys.stderr.isatty() and os.environ.get("TERM") != "dumb":
+        color = not os.environ.get("NO_COLOR")
+        for handler in logging.getLogger().handlers:
+            handler.setFormatter(_TerminalLogFormatter(color=color))
+
+
+class _TerminalLogFormatter(logging.Formatter):
+    """`✗ message` for errors, `! message` for warnings, `· message` below;
+    the mark is colored unless `color` is off (`NO_COLOR`)."""
+
+    def __init__(self, *, color: bool) -> None:
+        super().__init__()
+        self._color = color
+
+    def format(self, record: logging.LogRecord) -> str:
+        if record.levelno >= logging.ERROR:
+            mark, code = "✗", "31"
+        elif record.levelno >= logging.WARNING:
+            mark, code = "!", "33"
+        else:
+            mark, code = "·", "2"
+        if self._color:
+            mark = f"\x1b[{code}m{mark}\x1b[0m"
+        text = f"{mark} {record.getMessage()}"
+        if record.exc_info:
+            text += "\n" + self.formatException(record.exc_info)
+        return text
 
 
 # ---------------------------------------------------------------------------
 # Graceful cancellation helpers
 # ---------------------------------------------------------------------------
+
+
+def _say_stopping() -> None:
+    """Acknowledge Ctrl+C. A progress display on a terminal says it in its
+    final line (`Stopped after …`), so stay quiet then."""
+    if display_mode() is not DisplayMode.TERMINAL:
+        print("\nStopping…")
 
 
 def _run_async_cmd(coro_fn: Any, *, quiet: bool = False) -> None:
@@ -73,7 +136,7 @@ def _run_async_cmd(coro_fn: Any, *, quiet: bool = False) -> None:
         cancelled = True
         _core.cancel_all()
         if not quiet:
-            print("\nStopping...")
+            _say_stopping()
         # Restore default handler so a second Ctrl+C kills immediately.
         signal.signal(signal.SIGINT, signal.SIG_DFL)
 
@@ -90,7 +153,7 @@ def _run_async_cmd(coro_fn: Any, *, quiet: bool = False) -> None:
         asyncio.run(_wrapper())
     except KeyboardInterrupt:
         if not quiet:
-            print("\nStopping...")
+            _say_stopping()
     finally:
         signal.signal(signal.SIGINT, prev_handler)
 
@@ -191,6 +254,37 @@ def _format_db_path(env: Environment) -> str:
         return str(path)
     except Exception:
         return str(path)
+
+
+def _print_header(action: str, env: Environment) -> None:
+    """Print a command's header: the coconut banner on a terminal, otherwise
+    the same facts on one line."""
+    where = (
+        f"{env.name} · {env.settings.db_path}"
+        if env.name
+        else str(env.settings.db_path)
+    )
+    if _banner.enabled():
+        click.echo(_banner.render(_banner.version_label(), action, where))
+    else:
+        click.echo(f"{_banner.version_label()} · {action} · {where}")
+
+
+def _say_done(mark: Literal["ok", "info"], text: str, detail: str = "") -> None:
+    """A one-line result in the progress display's voice: `✓ text (detail)`.
+    `mark` is `ok` (✓, green) or `info` (●, cyan)."""
+    glyph, code = {"ok": ("✓", "32"), "info": ("●", "36")}[mark]
+    detail = f" ({detail})" if detail else ""
+    if _banner.enabled():
+        click.echo(
+            f"\x1b[{code}m{glyph}\x1b[0m \x1b[1m{text}\x1b[0m\x1b[90m{detail}\x1b[0m"
+        )
+    else:
+        click.echo(f"{glyph} {text}{detail}")
+
+
+def _format_secs(secs: float) -> str:
+    return "<0.1s" if secs < 0.05 else f"{secs:.1f}s"
 
 
 def _confirm_yes(prompt: str) -> bool:
@@ -542,6 +636,8 @@ async def _print_tree_streaming(
 )
 def cli(env_file: str | None = None, app_dir: str | None = "") -> None:
     """CLI for CocoIndex."""
+    _utf8_when_piped(sys.stdout)
+    _utf8_when_piped(sys.stderr)
     _setup_logging()
 
     dotenv_path = env_file or find_dotenv(usecwd=True)
@@ -675,6 +771,13 @@ def show(
     Otherwise, `--db` and `--app-name` can be used to inspect an app
     directly from its database without loading the module.
 
+    \b
+    `STABLE_PATH` is written the way this command prints paths, so a line of
+    output can be pasted straight back in. Each part carries its key type:
+    `@symbol`, `"string"`, `b"bytes"`, `123`, `true`, `false`, `null`, a UUID,
+    `[a,b]` for arrays, and `#<hex>` for fingerprints. For example:
+    `cocoindex show ./app.py '/@process_files/"rfc8259.md"'`.
+
     """
     if (recursive or parents) and not stable_path:
         raise click.ClickException(
@@ -684,6 +787,8 @@ def show(
         raise click.ClickException(
             "--target-states cannot be combined with stable_path, -l, -r or -p."
         )
+    # Parse once, before the app module is imported or the database opened.
+    path_obj = _parse_stable_path(stable_path) if stable_path is not None else None
 
     if app_target:
         if db or app_name:
@@ -703,7 +808,7 @@ def show(
                 _load_app(app_target),
                 tree=tree,
                 long_format=long_format,
-                stable_path=stable_path,
+                stable_path=path_obj,
                 recursive=recursive,
                 parents=parents,
                 fingerprints=fingerprints,
@@ -723,7 +828,7 @@ def show(
                 app_name,
                 tree=tree,
                 long_format=long_format,
-                stable_path=stable_path,
+                stable_path=path_obj,
                 recursive=recursive,
                 parents=parents,
                 fingerprints=fingerprints,
@@ -741,13 +846,25 @@ def show(
         )
 
 
+def _parse_selected_path(text: str) -> StablePath:
+    try:
+        return StablePath(_core.StablePath.parse(text))
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="'--select'") from e
+
+
 def _parse_stable_path(path_str: str) -> StablePath:
     """Parse a CLI stable path string into a StablePath.
 
-    Accepts formats like:
-      /"files"/"file1.txt"   (quoted parts, as displayed by StablePath.__str__)
-      /files/file1.txt       (unquoted parts)
+    Reads the path as `cocoindex show` prints it, as `--select` does:
+      /@process_file/"docs/a.md"   (a Symbol, then a string)
+    Text that is not in that form is read the older way, every part a string:
+      /files/file1.txt
     """
+    try:
+        return StablePath(_core.StablePath.parse(path_str))
+    except ValueError:
+        pass
     path = StablePath()
     # Strip leading slash
     stripped = path_str.strip("/")
@@ -765,7 +882,7 @@ async def _show_from_app(
     app: App[Any, Any],
     tree: bool = False,
     long_format: bool = False,
-    stable_path: str | None = None,
+    stable_path: StablePath | None = None,
     recursive: bool = False,
     parents: bool = False,
     fingerprints: bool = False,
@@ -773,15 +890,14 @@ async def _show_from_app(
     try:
         if stable_path is not None:
             # Targeted query — no scan needed
-            path_obj = _parse_stable_path(stable_path)
             details = await query_stable_path_details(
                 app,
-                path_obj,
+                stable_path,
                 include_children=recursive,
                 recursive=recursive,
                 include_parents=parents,
             )
-            _print_details(details, fingerprints)
+            _print_details(details, stable_path, fingerprints)
         elif long_format:
             # Stream details in one read txn with one shared resolver
             # (no buffering, no per-path txn/resolver).
@@ -803,16 +919,12 @@ async def _show_from_app(
         await _stop_all_environments()
 
 
-async def _show_from_database(
-    db_path: str,
-    app_name: str,
-    tree: bool = False,
-    long_format: bool = False,
-    stable_path: str | None = None,
-    recursive: bool = False,
-    parents: bool = False,
-    fingerprints: bool = False,
-) -> None:
+def _open_db_env(db_path: str, app_name: str) -> Environment:
+    """Open an environment for `--db`/`--app-name`, checking both exist.
+
+    Without this, a typo'd app name reads as an app with nothing in it, and
+    every downstream lookup reports its own subject as missing.
+    """
     db_path_obj = pathlib.Path(db_path)
     if not db_path_obj.exists():
         raise click.ClickException(f"Database path does not exist: {db_path}")
@@ -823,18 +935,37 @@ async def _show_from_database(
         Settings(db_path=db_path_obj),
         event_loop=asyncio.get_running_loop(),
     )
+    persisted = _get_persisted_app_names(env)
+    if app_name not in persisted:
+        available = ", ".join(sorted(persisted)) if persisted else "(none)"
+        raise click.ClickException(
+            f"No app named '{app_name}' in {db_path}. Available: {available}"
+        )
+    return env
+
+
+async def _show_from_database(
+    db_path: str,
+    app_name: str,
+    tree: bool = False,
+    long_format: bool = False,
+    stable_path: StablePath | None = None,
+    recursive: bool = False,
+    parents: bool = False,
+    fingerprints: bool = False,
+) -> None:
+    env = _open_db_env(db_path, app_name)
 
     if stable_path is not None:
-        path_obj = _parse_stable_path(stable_path)
         details = await query_stable_path_details_by_name(
             env,
             app_name,
-            path_obj,
+            stable_path,
             include_children=recursive,
             recursive=recursive,
             include_parents=parents,
         )
-        _print_details(details, fingerprints)
+        _print_details(details, stable_path, fingerprints)
     elif long_format:
         click.echo("Stable paths:")
         count = 0
@@ -871,16 +1002,7 @@ async def _show_target_states_from_database(
     tree: bool = False,
     fingerprints: bool = False,
 ) -> None:
-    db_path_obj = pathlib.Path(db_path)
-    if not db_path_obj.exists():
-        raise click.ClickException(f"Database path does not exist: {db_path}")
-
-    from cocoindex._internal.setting import Settings
-
-    env = Environment(
-        Settings(db_path=db_path_obj),
-        event_loop=asyncio.get_running_loop(),
-    )
+    env = _open_db_env(db_path, app_name)
     await _print_target_states(
         iter_target_states_by_name(env, app_name), fingerprints, tree
     )
@@ -931,13 +1053,13 @@ async def _print_target_states(
 
 
 def _print_details(
-    details: list[_core.StablePathDetail], fingerprints: bool = False
+    details: list[_core.StablePathDetail],
+    path: StablePath,
+    fingerprints: bool = False,
 ) -> None:
-    """Print a list of StablePathDetail in multi-line format."""
+    """Print the result of a targeted stable-path query."""
     if not details:
-        click.echo("Stable paths:")
-        click.echo("  (none)")
-        return
+        raise click.ClickException(f"Stable path not found: {path}")
 
     click.echo("Stable paths:")
     for detail in details:
@@ -994,6 +1116,20 @@ async def _stop_all_environments() -> None:
             await env.stop()
 
 
+def _fail_on_unhandled_failures(handle: UpdateHandle[Any], verb: str) -> None:
+    """Exit 1 when a component failure nobody took ownership of happened.
+
+    A failure is unhandled when no exception handler was registered for it,
+    or every handler in the chain re-raised. `--quiet` keeps the message:
+    Click prints it to stderr.
+    """
+    failures = handle._unhandled_failures()
+    if failures:
+        raise click.ClickException(
+            f"{verb} finished with {failures} unhandled component failure(s)."
+        )
+
+
 @cli.command()
 @click.argument("app_target", type=str)
 @click.option(
@@ -1046,6 +1182,19 @@ async def _stop_all_environments() -> None:
     default=False,
     help="Compute target actions without applying them. Prints planned actions.",
 )
+@click.option(
+    "--select",
+    "select",
+    multiple=True,
+    metavar="PATH",
+    callback=lambda _ctx, _param, value: [_parse_selected_path(v) for v in value],
+    help=(
+        "Run only the component at PATH and the components below it; repeat "
+        "to run several. Write PATH as `cocoindex show` prints it, such as "
+        "'/@process_file/\"docs/a.md\"'. Other components are not run and "
+        "not treated as gone."
+    ),
+)
 def update(
     app_target: str,
     force: bool,
@@ -1054,9 +1203,13 @@ def update(
     full_reprocess: bool,
     live: bool,
     preview: bool,
+    select: list[StablePath],
 ) -> None:
     """
     Run an app in catch-up mode. With --live, run in live mode.
+
+    Exits with status 1 if a component failure goes unhandled: no exception
+    handler is registered for it, or every handler re-raised. Not with --live.
 
     `APP_TARGET`: `path/to/app.py`, `module`, `path/to/app.py:app_name`, or `module:app_name`.
     """
@@ -1064,6 +1217,9 @@ def update(
         raise click.UsageError("--preview and --reset cannot be used together.")
     if preview and live:
         raise click.UsageError("--preview and --live cannot be used together.")
+    if select and reset:
+        raise click.UsageError("--select and --reset cannot be used together.")
+    component_selector = select or None
 
     app = _load_app(app_target)
 
@@ -1073,22 +1229,34 @@ def update(
         try:
             env = await app._environment._get_env()
             if not quiet:
-                print(
-                    f"Running app '{app._name}' from environment '{env.name}' (db path: {env.settings.db_path})"
-                )
+                verb = "Previewing" if preview else "Watching" if live else "Updating"
+                _print_header(f"{verb} {app._name}", env)
 
             if preview:
                 handle = app.update(
                     full_reprocess=full_reprocess,
                     preview=True,
+                    component_selector=component_selector,
                 )
+                started = time.monotonic()
                 actions: list[Any] = await handle.result()
-                click.echo("Preview: planned target actions")
+                took = f"preview · {_format_secs(time.monotonic() - started)}"
                 if actions:
+                    n = len(actions)
+                    _say_done(
+                        "info", f"{n} planned change{'s' if n != 1 else ''}", took
+                    )
                     for action in actions:
                         click.echo(f"  {action!r}")
                 else:
-                    click.echo("  No target actions planned.")
+                    # A preview with failed components is missing their
+                    # changes, so "Nothing to change" would overstate it:
+                    # no green mark for an incomplete preview.
+                    mark: Literal["ok", "info"] = (
+                        "info" if handle._unhandled_failures() else "ok"
+                    )
+                    _say_done(mark, "Nothing to change", took)
+                _fail_on_unhandled_failures(handle, "Preview")
                 return
 
             # --reset: drop existing state first (equivalent to `cocoindex drop ...`)
@@ -1108,11 +1276,17 @@ def update(
             handle = app.update(
                 full_reprocess=full_reprocess,
                 live=live,
+                component_selector=component_selector,
             )
             if not quiet:
                 await show_progress(handle)
             else:
                 await handle.result()
+            # Surface unhandled component failures in the exit status so
+            # schedulers (cron, CI) can detect a failed run. Live mode is
+            # excluded: cumulative failures do not describe current health.
+            if not live:
+                _fail_on_unhandled_failures(handle, "Update")
         finally:
             await _stop_all_environments()
 
@@ -1155,14 +1329,12 @@ def drop(app_target: str, force: bool = False, quiet: bool = False) -> None:
             persisted_names = _get_persisted_app_names(env)
 
             if not quiet:
-                click.echo(
-                    f"Preparing to drop app '{app._name}' from environment '{env.name}' (db path: {env.settings.db_path})"
-                )
+                _print_header(f"Dropping {app._name}", env)
 
             if app._name not in persisted_names:
                 if not quiet:
-                    click.echo(
-                        f"App '{app._name}' has no persisted state. Nothing to drop."
+                    _say_done(
+                        "ok", "Nothing to drop", f"{app._name} has no stored state"
                     )
                 return
 
@@ -1174,10 +1346,13 @@ def drop(app_target: str, force: bool = False, quiet: bool = False) -> None:
                         click.echo("Drop operation aborted.")
                     return
 
+            started = time.monotonic()
             await app.drop()
             if not quiet:
-                click.echo(
-                    f"Dropped app '{app._name}' from environment '{env.name}' and reverted its target states."
+                _say_done(
+                    "ok",
+                    f"Dropped {app._name}",
+                    f"target states reverted · {_format_secs(time.monotonic() - started)}",
                 )
         finally:
             await _stop_all_environments()
@@ -1246,6 +1421,140 @@ def init(project_name: str | None, dir: str | None) -> None:
             click.echo("  1. uv run cocoindex update main.py")
     except Exception as e:
         raise click.ClickException(f"Failed to create project: {e}") from e
+
+
+# ---------------------------------------------------------------------------
+# auth: the interactive sign-ins of connectors that read a personal account.
+# `auth sign-in <provider>` and `auth sign-out <provider>`, one command per
+# provider under each, each with the arguments its provider needs.
+# ---------------------------------------------------------------------------
+
+
+@cli.group("auth")
+def auth_group() -> None:
+    """Sign in to or out of the accounts connectors read (experimental)."""
+
+
+@auth_group.group("sign-in")
+def auth_sign_in_group() -> None:
+    """Sign in to an account a connector reads."""
+
+
+@auth_group.group("sign-out")
+def auth_sign_out_group() -> None:
+    """Sign out of an account a connector reads."""
+
+
+def _sign_in(account: "UserAccountBase", client_secrets: str | None) -> None:
+    """Run ``account``'s interactive sign-in and say who signed in."""
+    from cocoindex.connectors.google_drive import SignInError
+
+    try:
+        email = account.sign_in(client_secrets)
+    except SignInError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Signed in as {email}.")
+
+
+def _sign_out(account: "UserAccountBase") -> None:
+    """End ``account``'s sign-in and say whether there was one."""
+    from cocoindex.connectors.google_drive import SignInError
+
+    try:
+        existed = account.sign_out()
+    except SignInError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("Signed out." if existed else "No sign-in was stored.")
+
+
+_CLIENT_SECRETS_ARGUMENT = click.argument(
+    "client_secrets",
+    required=False,
+    type=click.Path(exists=True, dir_okay=False, resolve_path=True),
+)
+
+
+@auth_sign_in_group.command("google-drive")
+@_CLIENT_SECRETS_ARGUMENT
+@click.option(
+    "--token-path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Where to keep the sign-in; default: cocoindex/google_drive_token.json "
+    "under the user's config directory.",
+)
+def google_drive_sign_in(client_secrets: str | None, token_path: str | None) -> None:
+    """Sign in with a Google account to read its Google Drive.
+
+    Uses CocoIndex's own OAuth client when this release includes one. To use a
+    Desktop-app OAuth client of your own, pass CLIENT_SECRETS, the JSON file you
+    downloaded for it.
+
+    Opens the consent page in the browser, or prints the link when this host has
+    none, and keeps the tokens in a file readable by this user only.
+    """
+    from cocoindex.connectors.google_drive import UserAccount
+
+    _sign_in(UserAccount(token_path), client_secrets)
+
+
+@auth_sign_out_group.command("google-drive")
+@click.option(
+    "--token-path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="The sign-in to end; default: the one `auth sign-in google-drive` "
+    "writes by default.",
+)
+def google_drive_sign_out(token_path: str | None) -> None:
+    """Revoke the sign-in at Google and delete its token file."""
+    from cocoindex.connectors.google_drive import UserAccount
+
+    _sign_out(UserAccount(token_path))
+
+
+@auth_sign_in_group.command("google-docs")
+@_CLIENT_SECRETS_ARGUMENT
+@click.option(
+    "--token-path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Where to keep the sign-in; default: cocoindex/google_docs_token.json "
+    "under the user's config directory.",
+)
+def google_docs_sign_in(client_secrets: str | None, token_path: str | None) -> None:
+    """Sign in with a Google account to keep Google Docs in its Drive.
+
+    Asks only for access to the files CocoIndex creates (drive.file): the docs
+    it creates and edits, nothing else in the Drive. The sign-in is kept apart
+    from `auth sign-in google-drive`'s.
+
+    Uses CocoIndex's own OAuth client when this release includes one. To use a
+    Desktop-app OAuth client of your own, pass CLIENT_SECRETS, the JSON file you
+    downloaded for it.
+    """
+    from cocoindex.connectors.google_docs import UserAccount
+
+    _sign_in(UserAccount(token_path), client_secrets)
+
+
+@auth_sign_out_group.command("google-docs")
+@click.option(
+    "--token-path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="The sign-in to end; default: the one `auth sign-in google-docs` "
+    "writes by default.",
+)
+def google_docs_sign_out(token_path: str | None) -> None:
+    """Revoke the Google Docs sign-in at Google and delete its token file.
+
+    Google revokes everything the OAuth client holds for the account, so an
+    `auth sign-in google-drive` made with the same client ends too.
+    """
+    from cocoindex.connectors.google_docs import UserAccount
+
+    _sign_out(UserAccount(token_path))
 
 
 if __name__ == "__main__":

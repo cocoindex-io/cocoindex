@@ -97,7 +97,7 @@ impl Persist for PyStoredValue {
         } // mutex released before acquiring GIL
 
         // Slow path: acquire GIL, extract object, release mutex, then serialize
-        Python::attach(|py| {
+        py_attach(|py| {
             // 1st acquisition: double-check and extract object reference
             let obj = {
                 let data = self.inner.lock().unwrap();
@@ -132,7 +132,7 @@ impl Persist for PyStoredValue {
 }
 
 fn debug_py_any(f: &mut std::fmt::Formatter<'_>, value: &Py<PyAny>) -> std::fmt::Result {
-    Python::attach(|py| {
+    py_attach(|py| {
         let value = value.bind(py);
         match value.repr() {
             Ok(repr) => match repr.to_str() {

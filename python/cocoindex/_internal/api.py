@@ -10,12 +10,15 @@ from typing import (
     Generic,
     Iterable,
     ParamSpec,
+    Protocol,
     TypeVar,
     cast,
     overload,
+    runtime_checkable,
 )
 
 from . import core, environment
+from .core import AlreadyDeclaredError
 from .app import App, AppConfig, DropHandle, UpdateHandle, show_progress
 from .deadline import (
     DeadlineExceededError,
@@ -46,6 +49,7 @@ from .stable_path import StableKey
 from .batching import RetryWithSmallerBatch
 from .logic_propagated_to_callers import logic_propagated_to_callers, logic_tracked
 from .logic_dep import LogicDep, use_logic_dep
+from .data_dep import DataDep, use_data_dep
 from .function import (
     AnyCallable,
     AsyncCallable,
@@ -107,7 +111,9 @@ from .runner import (
 
 from .memo_fingerprint import (
     memo_fingerprint,
+    prev_type_id,
     register_memo_key_function,
+    register_memo_type,
     NotMemoKeyable,
 )
 
@@ -184,6 +190,7 @@ class ComponentMountHandle:
 async def use_mount(
     subpath: ComponentSubpath,
     processor_fn: AsyncCallable[P, ResolvesTo[ReturnT]],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ReturnT: ...
@@ -191,6 +198,7 @@ async def use_mount(
 async def use_mount(
     subpath: ComponentSubpath,
     processor_fn: Callable[P, ResolvesTo[ReturnT]],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ReturnT: ...
@@ -198,6 +206,7 @@ async def use_mount(
 async def use_mount(
     subpath: ComponentSubpath,
     processor_fn: AsyncCallable[P, ReturnT],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ReturnT: ...
@@ -205,30 +214,35 @@ async def use_mount(
 async def use_mount(
     subpath: ComponentSubpath,
     processor_fn: Callable[P, ReturnT],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ReturnT: ...
 @overload
 async def use_mount(
     processor_fn: AsyncCallable[P, ResolvesTo[ReturnT]],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ReturnT: ...
 @overload
 async def use_mount(
     processor_fn: Callable[P, ResolvesTo[ReturnT]],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ReturnT: ...
 @overload
 async def use_mount(
     processor_fn: AsyncCallable[P, ReturnT],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ReturnT: ...
 @overload
 async def use_mount(
     processor_fn: Callable[P, ReturnT],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ReturnT: ...
@@ -310,6 +324,12 @@ async def use_mount(*pos_args: Any, **kwargs: Any) -> Any:
     return pyvalue.get(fn_ret_deserializer(processor_fn))
 
 
+def _skips_mount(parent_ctx: ComponentContext, child_path: core.StablePath) -> bool:
+    return core.skips_mount(
+        child_path, parent_ctx._core_processor_ctx, parent_ctx._core_fn_call_ctx
+    )
+
+
 async def _mount_live_component(
     parent_ctx: ComponentContext,
     child_path: core.StablePath,
@@ -325,12 +345,16 @@ async def _mount_live_component(
     """
     from .live_component import _process_live_wrapper
 
-    controller, readiness_handle = await core.mount_live_async(
+    mounted = await core.mount_live_async(
         child_path,
         parent_ctx._core_processor_ctx,
         parent_ctx._core_fn_call_ctx,
         parent_ctx._core_processor_ctx.live,
     )
+    if mounted is None:
+        # The update's component selector leaves this component out.
+        return ComponentMountHandle([])
+    controller, readiness_handle = mounted
 
     operator = LiveComponentOperator(controller, instance, parent_ctx._env, child_path)
 
@@ -343,6 +367,7 @@ async def _mount_live_component(
 async def mount(
     subpath: ComponentSubpath,
     processor_fn: AnyCallable[P, Any],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ComponentMountHandle: ...
@@ -351,6 +376,7 @@ async def mount(
 @overload
 async def mount(
     processor_fn: AnyCallable[P, Any],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ComponentMountHandle: ...
@@ -400,6 +426,11 @@ async def mount(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
     parent_ctx = get_context_from_ctx()
     child_path = build_child_path(parent_ctx, subpath)
 
+    # Asked before anything is prepared: a live component's constructor and a
+    # memo key are user code, which an unselected component must not run.
+    if _skips_mount(parent_ctx, child_path):
+        return ComponentMountHandle([])
+
     if is_live_component_class(processor_fn):
         instance = processor_fn(*args, **kwargs)
         return await _mount_live_component(parent_ctx, child_path, instance)
@@ -434,6 +465,7 @@ async def mount_each(
     subpath: ComponentSubpath,
     fn: AnyCallable[Concatenate[T, P], Any],
     items: _ItemsType[T],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ComponentMountHandle: ...
@@ -443,6 +475,7 @@ async def mount_each(
 async def mount_each(
     fn: AnyCallable[Concatenate[T, P], Any],
     items: _ItemsType[T],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> ComponentMountHandle: ...
@@ -474,7 +507,8 @@ async def mount_each(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
         A handle that can be used to wait until all processing units are ready.
 
     Raises:
-        ValueError: If a keyed iterable yields the same key more than once.
+        AlreadyDeclaredError: If a keyed iterable yields the same key more than
+            once (a ``ValueError`` subclass).
     """
     check_cancellation()
     check_not_in_process_live("coco.mount_each")
@@ -500,6 +534,8 @@ async def mount_each(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
     child_path = build_child_path(parent_ctx, subpath)
 
     if isinstance(items, LiveMapFeed):
+        if _skips_mount(parent_ctx, child_path):
+            return ComponentMountHandle([])
         # Live data source: the per-item `fn` (whether a plain function or a
         # LiveComponent class) is dispatched through `mount()` / `operator.update()`
         # inside `_MountEachLiveComponent`, both of which already handle live
@@ -517,6 +553,8 @@ async def mount_each(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
 
     async def _mount_one(key: StableKey, item: Any) -> None:
         item_path = child_path.concat(key)
+        if _skips_mount(parent_ctx, item_path):
+            return
         if fn_is_live:
             instance = fn(item, *extra_args, **kwargs)
             handle = await _mount_live_component(parent_ctx, item_path, instance)
@@ -539,13 +577,35 @@ async def mount_each(*pos_args: Any, **kwargs: Any) -> ComponentMountHandle:
         )
         core_handles.append(core_handle)
 
-    if isinstance(items, AsyncIterable):
+    # Under a selector that leaves out some keys, read only the ones it may
+    # run: none at all, or, from a source that reads by key, just those.
+    keys = core.mount_each_keys(
+        child_path, parent_ctx._core_processor_ctx, parent_ctx._core_fn_call_ctx
+    )
+    if keys is not None and (not keys or isinstance(items, _ReadableByKey)):
+        if keys:
+            async for key, item in items.__coco_items_for_keys__(keys):
+                await _mount_one(key, item)
+    elif isinstance(items, AsyncIterable):
         async for key, item in items:
             await _mount_one(key, item)
     else:
         for key, item in items:
             await _mount_one(key, item)
     return ComponentMountHandle(core_handles)
+
+
+@runtime_checkable
+class _ReadableByKey(Protocol):
+    """Items of a source that can read single keys, as well as list them all.
+    An update that runs only some components (``component_selector``) reads
+    just the keys it may run instead of listing everything."""
+
+    def __coco_items_for_keys__(
+        self, keys: list[StableKey], /
+    ) -> AsyncIterable[tuple[StableKey, Any]]:
+        """The items with these keys that the source holds, in any order."""
+        ...
 
 
 # Keep map task failures wrapped so a user function can return an Exception
@@ -563,6 +623,7 @@ class _MapTaskFailure:
 async def map(
     fn: Callable[Concatenate[T, P], Coroutine[Any, Any, ReturnT]],
     items: Iterable[T] | AsyncIterable[T],
+    /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> list[ReturnT]:
@@ -882,9 +943,13 @@ def use_state(
         # initial_value passed unserialized; engine core drops it if a value is
         # already stored on the previous run for this key.
         stored = ctx._core_processor_ctx.use_state(key, initial_value)
+    except AlreadyDeclaredError:
+        # A second use_state() of one key in one component run: typed, so a
+        # caller can branch on it as on any other repeated declaration.
+        raise
     except ValueError as e:
-        # Rust client errors surface as ValueError; normalize to RuntimeError so
-        # all use_state usage errors have a consistent type for callers.
+        # Other Rust client errors surface as ValueError; normalize to
+        # RuntimeError so use_state usage errors have a consistent type.
         raise RuntimeError(str(e)) from None
     if type_hint is not None:
         deserializer = get_deserialize_fn(
@@ -920,9 +985,12 @@ __all__ = [
     "logic_tracked",
     "LogicDep",
     "use_logic_dep",
+    "DataDep",
+    "use_data_dep",
     "timeout",
     "check_cancellation",
     "DeadlineExceededError",
+    "AlreadyDeclaredError",
     # .batching
     "RetryWithSmallerBatch",
     # .context_keys
@@ -959,7 +1027,9 @@ __all__ = [
     "serialize_by_pickle",
     # .memo_fingerprint
     "memo_fingerprint",
+    "prev_type_id",
     "register_memo_key_function",
+    "register_memo_type",
     "NotMemoKeyable",
     # .pending_marker
     "MaybePendingS",

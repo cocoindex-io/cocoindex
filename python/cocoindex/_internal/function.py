@@ -41,10 +41,19 @@ from .batching import (
     wrap_batch_fn_sync,
 )
 from .component_ctx import (
+    ComponentContext,
     _context_var,
     _enter_component_context,
 )
 from .context_keys import resolve_awaitables_sync
+from .data_dep import (
+    DataDepValidation,
+    RefreshedDataDep,
+    StoredDataDep,
+    decode_stored_data_deps,
+    validate_data_deps_async,
+    validate_data_deps_sync,
+)
 from .deadline import (
     DeadlineContext,
     check_cancellation as _deadline_checkpoint,
@@ -160,6 +169,7 @@ class Function(Protocol[P, R_co]):
         self: Function[P0, R_co],
         env: Environment,
         path: core.StablePath,
+        /,
         *args: P0.args,
         **kwargs: P0.kwargs,
     ) -> core.ComponentProcessor[R_co]: ...
@@ -179,6 +189,9 @@ class StateMethodsResult(NamedTuple):
     new_context_states: dict[core.Fingerprint, list[Any]]
     can_reuse: bool
     states_changed: bool
+    # Data dependencies after validation (`data_dep.DataDepValidation.refreshed`).
+    # Index 4: the Rust bridge reads the handler's result positionally.
+    new_data_deps: tuple[RefreshedDataDep, ...] = ()
     # Indices into `new_states` whose state function asked to be called again
     # after the function body (`MemoStateOutcome.recollect_after_run`).
     recollect: tuple[int, ...] = ()
@@ -406,6 +419,192 @@ async def _recollect_states_async(
     return states
 
 
+_SYNC_RUNNING_LOOP_ERROR_MSG = (
+    "Memo state function returned an awaitable from a sync context "
+    "with a running event loop. Use @coco.fn.as_async for the "
+    "decorated function instead."
+)
+
+
+def _data_deps_decode_failed() -> DataDepValidation:
+    return DataDepValidation(refreshed=[], can_reuse=False, states_changed=False)
+
+
+def _probe_data_deps_sync(
+    guard: core.FnCallMemoGuard,
+    processor_ctx: core.ComponentProcessorContext,
+    *,
+    where: str,
+) -> DataDepValidation | None:
+    """Decode and validate a hit entry's stored data dependencies, against the
+    verdicts of ``processor_ctx``'s operation.
+
+    ``None`` when the entry recorded none. A decode failure (kind gone, stored
+    key or state no longer deserializes) is a logged miss and calls no
+    validator; a validator's exception propagates.
+    """
+    stored = guard.cached_data_deps
+    if not stored:
+        return None
+    decoded = decode_stored_data_deps(stored, where=where)
+    if decoded is None:
+        return _data_deps_decode_failed()
+    return validate_data_deps_sync(
+        decoded,
+        processor_ctx.data_dep_verdicts,
+        running_loop_error_msg=_SYNC_RUNNING_LOOP_ERROR_MSG,
+    )
+
+
+async def _probe_data_deps_async(
+    guard: core.FnCallMemoGuard,
+    processor_ctx: core.ComponentProcessorContext,
+    *,
+    where: str,
+) -> DataDepValidation | None:
+    """Async variant of :func:`_probe_data_deps_sync`."""
+    stored = guard.cached_data_deps
+    if not stored:
+        return None
+    decoded = decode_stored_data_deps(stored, where=where)
+    if decoded is None:
+        return _data_deps_decode_failed()
+    return await validate_data_deps_async(decoded, processor_ctx.data_dep_verdicts)
+
+
+async def _validate_component_data_deps(
+    validated: StateMethodsResult,
+    data_deps_stored: list[StoredDataDep] | None,
+    comp_ctx: core.ComponentProcessorContext,
+    *,
+    where: str,
+) -> StateMethodsResult:
+    """Fold a component entry's stored data dependencies into the state
+    validation result: decode phase, then validators, against the verdicts of
+    ``comp_ctx``'s operation (see ``data_dep``)."""
+    if not data_deps_stored:
+        return validated
+    decoded = decode_stored_data_deps(data_deps_stored, where=where)
+    if decoded is None:
+        return validated._replace(can_reuse=False)
+    dd = await validate_data_deps_async(decoded, comp_ctx.data_dep_verdicts)
+    return validated._replace(
+        can_reuse=validated.can_reuse and dd.can_reuse,
+        states_changed=validated.states_changed or dd.states_changed,
+        new_data_deps=tuple(dd.refreshed),
+    )
+
+
+def _refresh_hit_entry(
+    guard: core.FnCallMemoGuard,
+    state_result: StateMethodsResult | None,
+    data_deps: DataDepValidation | None,
+) -> None:
+    """Refresh a hit entry whose states or data dependencies moved while
+    staying valid. Unchanged parts are handed back as their stored values, so
+    their bytes and fingerprints stay exactly what was stored."""
+    guard.update_memo_states(
+        state_result.new_states
+        if state_result is not None
+        else guard.cached_memo_states,
+        state_result.new_context_states
+        if state_result is not None
+        else guard.cached_context_memo_states,
+        data_deps.refreshed if data_deps is not None else None,
+    )
+
+
+def _data_dep_where(fn: Any) -> str:
+    return f"memoized function {getattr(fn, '__qualname__', repr(fn))}"
+
+
+class _ComponentStateHandling(NamedTuple):
+    """What a memoized component hands the core for memo-state handling."""
+
+    handler: Callable[..., Coroutine[Any, Any, Any]]
+    # Whether the handler has initial states to collect after a miss (argument
+    # state methods, or change-detected context values with state functions).
+    # When false the core skips the miss-path callback: the handler is then
+    # attached only to validate stored data dependencies on a hit.
+    collects_initial_states: bool
+
+
+def _make_component_state_handling(
+    env: Environment, path: core.StablePath, state_methods: list[StateFnEntry]
+) -> _ComponentStateHandling:
+    """The state handler of a memoized component (sync or async).
+
+    On a hit it validates the stored argument states, context states and data
+    dependencies; on a miss it collects the initial argument and context
+    states (the core calls it then only when ``collects_initial_states``).
+
+    TODO(future simplification): make the handler hit-only by pre-computing
+    the initial states at construction; see "Future simplification" in the
+    memo-validation spec.
+    """
+
+    async def _state_handler(
+        comp_ctx: core.ComponentProcessorContext,
+        positional_stored: list[Any] | None,
+        context_stored: dict[core.Fingerprint, list[Any]] | None,
+        data_deps_stored: list[StoredDataDep] | None,
+    ) -> StateMethodsResult:
+        # Note: `_enter_component_context` creates a fresh FnCallContext and
+        # joins it into comp_ctx on exit. If state functions call
+        # `use_context(...)`, their observed fps flow into comp_ctx.logic_deps
+        # — on cache-miss write that's correctly persisted as part of the new
+        # entry's logic_deps.
+        with _enter_component_context(env, path, comp_ctx):
+            if context_stored is not None:
+                # Cache hit: validate stored context states by calling the
+                # registered state functions with their stored prev.
+                context_entries = _collect_context_entries_from_stored(
+                    env, context_stored
+                )
+                validated = await _call_state_methods_async(
+                    state_methods,
+                    positional_stored,
+                    context_entries=context_entries,
+                    context_stored=context_stored,
+                )
+                if validated.recollect and not validated.can_reuse:
+                    raise ValueError(
+                        "MemoStateOutcome.recollect_after_run is supported "
+                        "for memoized functions, not for memoized components"
+                    )
+                if not validated.can_reuse:
+                    return validated
+                return await _validate_component_data_deps(
+                    validated,
+                    data_deps_stored,
+                    comp_ctx,
+                    where=f"component {path.to_string()}",
+                )
+            # Cache miss: look up the eager initial states for the context fps
+            # observed during function execution, in a single Rust call — no
+            # Python-side iteration over the logic deps set.
+            new_context = comp_ctx.initial_context_memo_states()
+            if state_methods:
+                positional_result = await _call_state_methods_async(state_methods, None)
+                new_positional = positional_result.new_states
+            else:
+                new_positional = []
+            # can_reuse / states_changed are unread by the core on the
+            # cache-miss path, so their values are conventional.
+            return StateMethodsResult(
+                new_states=new_positional,
+                new_context_states=new_context,
+                can_reuse=True,
+                states_changed=False,
+            )
+
+    return _ComponentStateHandling(
+        handler=_state_handler,
+        collects_initial_states=bool(state_methods)
+        or env.context_provider.has_any_context_state_fns(),
+    )
+
+
 def _collect_context_entries_from_stored(
     env: Environment,
     stored: dict[core.Fingerprint, list[Any]] | None,
@@ -602,7 +801,7 @@ def _build_sync_core_processor(
     processor_info: core.ComponentProcessorInfo,
     memo_fp: core.Fingerprint | None = None,
     logic_fp: core.Fingerprint | None = None,
-    state_handler: Callable[..., Coroutine[Any, Any, Any]] | None = None,
+    state_handling: _ComponentStateHandling | None = None,
     propagate_children_fn_logic: bool = True,
     deadline_context: DeadlineContext | None = None,
 ) -> core.ComponentProcessor[R_co]:
@@ -622,7 +821,9 @@ def _build_sync_core_processor(
         _build,
         processor_info,
         memo_fp,
-        state_handler,
+        state_handling.handler if state_handling is not None else None,
+        collects_initial_states=state_handling is None
+        or state_handling.collects_initial_states,
     )
 
 
@@ -797,7 +998,7 @@ class SyncFunction(Function[P, R_co]):
             return self
         return _BoundSyncMethod(self, instance)  # type: ignore[arg-type]
 
-    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R_co:
+    def __call__(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
         _deadline_checkpoint()
         # In subprocess, execute the raw function directly (no memo)
         if _in_subprocess():
@@ -835,7 +1036,7 @@ class SyncFunction(Function[P, R_co]):
         if self._logic_fp is not None:
             fn_ctx.add_fn_logic_dep(self._logic_fp)
         try:
-            if self._memo:
+            if self._memo and not parent_ctx._in_batch_body:
                 state_methods: list[StateFnEntry] = []
                 memo_args: tuple[Any, ...] = args  # type: ignore[assignment]
                 memo_kwargs: dict[str, Any] = kwargs  # type: ignore[assignment]
@@ -864,6 +1065,7 @@ class SyncFunction(Function[P, R_co]):
                         context_entries = _collect_context_entries_from_stored(
                             env, stored_context_states
                         )
+                        state_result: StateMethodsResult | None = None
                         if state_methods or context_entries:
                             state_result = _call_state_methods_sync(
                                 state_methods,
@@ -882,11 +1084,24 @@ class SyncFunction(Function[P, R_co]):
                                 # below — re-execution may observe a different set
                                 # of change-detection context fps than the stored entry,
                                 # and validation only covers the stored set.
-                            elif state_result.states_changed:
-                                guard.update_memo_states(
-                                    state_result.new_states,
-                                    state_result.new_context_states,
-                                )
+                        # Data dependencies the entry recorded (`use_data_dep`):
+                        # validated only when the states still allow a reuse.
+                        data_deps = (
+                            _probe_data_deps_sync(
+                                guard,
+                                parent_ctx._core_processor_ctx,
+                                where=_data_dep_where(self._fn),
+                            )
+                            if use_cache
+                            else None
+                        )
+                        if data_deps is not None and not data_deps.can_reuse:
+                            use_cache = False
+                        if use_cache and (
+                            (state_result is not None and state_result.states_changed)
+                            or (data_deps is not None and data_deps.states_changed)
+                        ):
+                            _refresh_hit_entry(guard, state_result, data_deps)
 
                     if use_cache:
                         _deadline_checkpoint()
@@ -903,6 +1118,7 @@ class SyncFunction(Function[P, R_co]):
                         # to the component entry regardless of modes — see the
                         # core method).
                         guard.join_cached_logic_deps(fn_ctx)
+                        guard.join_cached_data_deps(fn_ctx)
                         assert guard.cached_value is not None
                         return cast(
                             R_co,
@@ -946,7 +1162,7 @@ class SyncFunction(Function[P, R_co]):
         finally:
             parent_ctx._core_fn_call_ctx.join_child(fn_ctx)
 
-    async def as_async(self, *args: P.args, **kwargs: P.kwargs) -> R_co:
+    async def as_async(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
         """Call this sync function wrapped in async (runs via asyncio.to_thread)."""
         return await asyncio.to_thread(self, *args, **kwargs)
 
@@ -954,6 +1170,7 @@ class SyncFunction(Function[P, R_co]):
         self: SyncFunction[P0, R_co],
         env: Environment,
         path: core.StablePath,
+        /,
         *args: P0.args,
         **kwargs: P0.kwargs,
     ) -> core.ComponentProcessor[R_co]:
@@ -982,83 +1199,14 @@ class SyncFunction(Function[P, R_co]):
                 memo_kwargs,
                 state_methods=state_methods,
             )
-        # Attach the component-level state handler only if there's something
-        # for it to do. Two triggers:
-        # 1. Positional state methods collected from argument canonicalization.
-        # 2. The env has at least one change-detected context value with registered
-        #    state functions — any of them *might* be observed during the
-        #    function body and need validation at memo-hit time.
-        # If neither is true, we can skip the Rust↔Python round-trip that the
-        # state handler would otherwise incur on every cache miss.
-        #
-        # TODO(future simplification): make this handler cache-hit-only.
-        # The cache-miss branch below is pure data collection (look up eager
-        # initial states for context, call positional state fns with
-        # NON_EXISTENCE). Both could be pre-computed at _core_processor time
-        # and passed into the Rust processor as new fields, letting
-        # execute_once's cache-miss path skip the Rust→Python callback
-        # entirely. Not urgent; see "Future simplification" in
-        # specs/memo_validation/spec.md and specs/core/internal_states.md.
-        state_handler: Callable[..., Coroutine[Any, Any, Any]] | None = None
-        if memo_fp is not None and (
-            state_methods or env.context_provider.has_any_context_state_fns()
-        ):
-            captured = state_methods
-
-            async def _state_handler(
-                comp_ctx: core.ComponentProcessorContext,
-                positional_stored: list[Any] | None,
-                context_stored: dict[core.Fingerprint, list[Any]] | None,
-            ) -> StateMethodsResult:
-                # Note: `_enter_component_context` creates a fresh FnCallContext
-                # and joins it into comp_ctx on exit. If state functions call
-                # `use_context(...)`, their observed fps flow into
-                # comp_ctx.logic_deps — on cache-miss write that's correctly
-                # persisted as part of the new entry's logic_deps.
-                with _enter_component_context(env, path, comp_ctx):
-                    if context_stored is not None:
-                        # Cache hit: validate stored context states by calling
-                        # the registered state functions with their stored prev.
-                        context_entries = _collect_context_entries_from_stored(
-                            env, context_stored
-                        )
-                        validated = await _call_state_methods_async(
-                            captured,
-                            positional_stored,
-                            context_entries=context_entries,
-                            context_stored=context_stored,
-                        )
-                        if validated.recollect and not validated.can_reuse:
-                            raise ValueError(
-                                "MemoStateOutcome.recollect_after_run is supported "
-                                "for memoized functions, not for memoized components"
-                            )
-                        return validated
-                    # Cache miss: look up the eager initial states for the
-                    # context fps observed during function execution, in a
-                    # single Rust call — no Python-side iteration over the
-                    # logic deps set.
-                    # TODO(future simplification): this branch is pure data
-                    # collection and should be moved out of the handler so
-                    # Rust's execute_once can skip the callback on cache miss.
-                    new_context = comp_ctx.initial_context_memo_states()
-                    if captured:
-                        positional_result = await _call_state_methods_async(
-                            captured, None
-                        )
-                        new_positional = positional_result.new_states
-                    else:
-                        new_positional = []
-                    # can_reuse / states_changed are unread by the core on the
-                    # cache-miss path, so their values are conventional.
-                    return StateMethodsResult(
-                        new_states=new_positional,
-                        new_context_states=new_context,
-                        can_reuse=True,
-                        states_changed=False,
-                    )
-
-            state_handler = _state_handler
+        # Attached for every memoized component: a stored entry may carry data
+        # dependencies (`use_data_dep`) with no argument or context states, and
+        # only the handler can validate them on a hit.
+        state_handling = (
+            _make_component_state_handling(env, path, state_methods)
+            if memo_fp is not None
+            else None
+        )
 
         return _build_sync_core_processor(
             self._fn,
@@ -1069,7 +1217,7 @@ class SyncFunction(Function[P, R_co]):
             self._processor_info,
             memo_fp,
             self._logic_fp,
-            state_handler,
+            state_handling,
             propagate_children_fn_logic=self._logic_tracking == "full",
             deadline_context=deadline_context,
         )
@@ -1091,11 +1239,11 @@ class _BoundSyncMethod(Generic[SelfT]):
     def __reduce__(self) -> tuple[Any, ...]:
         return _BoundSyncMethod, (self._func, self._instance)
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
         return self._func(self._instance, *args, **kwargs)
 
     def _core_processor(
-        self, env: Environment, path: core.StablePath, *args: Any, **kwargs: Any
+        self, env: Environment, path: core.StablePath, /, *args: Any, **kwargs: Any
     ) -> core.ComponentProcessor[Any]:
         return self._func._core_processor(env, path, self._instance, *args, **kwargs)
 
@@ -1111,7 +1259,7 @@ class _BoundSyncMethod(Generic[SelfT]):
             env, path, (self._instance, *args), kwargs, deadline_context
         )
 
-    async def as_async(self, *args: Any, **kwargs: Any) -> Any:
+    async def as_async(self, /, *args: Any, **kwargs: Any) -> Any:
         """Call this bound sync method wrapped in async (runs via asyncio.to_thread)."""
         return await asyncio.to_thread(self, *args, **kwargs)
 
@@ -1130,7 +1278,7 @@ def _build_async_core_processor(
     processor_info: core.ComponentProcessorInfo,
     memo_fp: core.Fingerprint | None = None,
     logic_fp: core.Fingerprint | None = None,
-    state_handler: Callable[..., Coroutine[Any, Any, Any]] | None = None,
+    state_handling: _ComponentStateHandling | None = None,
     propagate_children_fn_logic: bool = True,
     deadline_context: DeadlineContext | None = None,
 ) -> core.ComponentProcessor[R_co]:
@@ -1150,7 +1298,9 @@ def _build_async_core_processor(
         _build,
         processor_info,
         memo_fp,
-        state_handler,
+        state_handling.handler if state_handling is not None else None,
+        collects_initial_states=state_handling is None
+        or state_handling.collects_initial_states,
     )
 
 
@@ -1178,11 +1328,11 @@ class _BoundAsyncMethod(Generic[SelfT]):
             pickle.dumps(self._instance, protocol=pickle.HIGHEST_PROTOCOL),
         )
 
-    async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    async def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
         return await self._func(self._instance, *args, **kwargs)
 
     def _core_processor(
-        self, env: Environment, path: core.StablePath, *args: Any, **kwargs: Any
+        self, env: Environment, path: core.StablePath, /, *args: Any, **kwargs: Any
     ) -> core.ComponentProcessor[Any]:
         return self._func._core_processor(env, path, self._instance, *args, **kwargs)
 
@@ -1198,14 +1348,14 @@ class _BoundAsyncMethod(Generic[SelfT]):
             env, path, (self._instance, *args), kwargs, deadline_context
         )
 
-    async def as_async(self, *args: Any, **kwargs: Any) -> Any:
+    async def as_async(self, /, *args: Any, **kwargs: Any) -> Any:
         """Call this bound async method (same as __call__)."""
         return await self(*args, **kwargs)
 
-    async def _execute_orig_async_fn(self, *args: Any, **kwargs: Any) -> Any:
+    async def _execute_orig_async_fn(self, /, *args: Any, **kwargs: Any) -> Any:
         return await self._func._execute_orig_async_fn(self._instance, *args, **kwargs)
 
-    def _execute_orig_sync_fn(self, *args: Any, **kwargs: Any) -> Any:
+    def _execute_orig_sync_fn(self, /, *args: Any, **kwargs: Any) -> Any:
         return self._func._execute_orig_sync_fn(self._instance, *args, **kwargs)
 
     @staticmethod
@@ -1223,7 +1373,7 @@ class _BoundAsyncMethod(Generic[SelfT]):
 class _BatcherSlot(Generic[R]):
     """A batcher plus a count of in-flight calls currently sharing it.
 
-    A batcher is kept in `_batchers` only while at least one call is in flight,
+    A batcher is kept in its `_BatcherGroup` only while at least one call is in flight,
     so concurrent calls with the same key batch together. Once the last call
     drains (see `_release_batcher`), the slot is removed. This keeps idle
     batchers from accumulating, and — since the key embeds `id(self_obj)` —
@@ -1239,6 +1389,64 @@ class _BatcherSlot(Generic[R]):
     def __init__(self, batcher: core.Batcher[Any, R]) -> None:
         self.batcher = batcher
         self.in_flight = 0
+
+
+class _BatcherGroup:
+    """The batchers of one function/self/extra-arguments key, one per
+    environment, and the queue they share."""
+
+    __slots__ = ("queue", "by_env")
+
+    queue: core.BatchQueue
+    # Keyed by `id()` of the environment the calls are made in, ``None`` for
+    # calls made outside any component.
+    by_env: dict[int | None, _BatcherSlot[Any]]
+
+    def __init__(self, queue: core.BatchQueue) -> None:
+        self.queue = queue
+        self.by_env = {}
+
+
+class _BatchCall(NamedTuple):
+    """One call submitted to a batcher: its item, and the context of the
+    component it was made in (``None`` outside any component). The calls one
+    batcher takes were all made in components of one environment, or all
+    outside any component."""
+
+    caller_ctx: ComponentContext | None
+    item: Any
+
+
+@contextlib.contextmanager
+def _batch_body_frame(
+    calls: list[_BatchCall], *, propagate_children_fn_logic: bool
+) -> Iterator[list[Any]]:
+    """Run a batched body for ``calls`` under a frame of its own; yields their
+    items.
+
+    The batcher runs the body in a task of its own, outside every caller's
+    component, where a ``@coco.fn`` it calls would run untracked and
+    ``coco.use_context()`` would raise. The body serves calls from many
+    components, so it acts on none of them: it runs under a frame of its own,
+    which stands in for the frame of each call (``propagate_children_fn_logic``
+    is the function's own flag) and is joined into each of them as its body's.
+    """
+    items = [call.item for call in calls]
+    caller_ctx = calls[0].caller_ctx
+    if caller_ctx is None:
+        yield items
+        return
+    body_fn_ctx = core.FnCallContext(
+        propagate_children_fn_logic=propagate_children_fn_logic
+    )
+    tok = _context_var.set(caller_ctx._for_batch_body(body_fn_ctx))
+    try:
+        yield items
+    finally:
+        _context_var.reset(tok)
+        for call in calls:
+            assert call.caller_ctx is not None
+            call.caller_ctx._core_fn_call_ctx.join_body_shared(body_fn_ctx)
 
 
 class AsyncFunction(Function[P, R_co]):
@@ -1281,7 +1489,7 @@ class AsyncFunction(Function[P, R_co]):
     _return_deserializer: DeserializeFn | None
     _return_deserializer_lock: threading.Lock
 
-    _batchers: dict[object, _BatcherSlot[R_co]]
+    _batchers: dict[object, _BatcherGroup]
     _batchers_lock: threading.Lock
 
     def __init__(
@@ -1423,11 +1631,11 @@ class AsyncFunction(Function[P, R_co]):
             return self
         return _BoundAsyncMethod(self, instance)  # type: ignore[arg-type]
 
-    async def as_async(self, *args: P.args, **kwargs: P.kwargs) -> R_co:
+    async def as_async(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
         """Call this async function (same as __call__)."""
         return await self(*args, **kwargs)
 
-    async def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R_co:
+    async def __call__(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
         """Core implementation."""
         _deadline_checkpoint()
 
@@ -1445,7 +1653,7 @@ class AsyncFunction(Function[P, R_co]):
             memo_states_for_resolve: list[Any] | None = None
             recollect: tuple[int, ...] = ()
             context_states_for_resolve: dict[core.Fingerprint, list[Any]] | None = None
-            if self._memo and parent_ctx is not None:
+            if self._memo and parent_ctx is not None and not parent_ctx._in_batch_body:
                 env = parent_ctx._env
                 async_memo_args: tuple[Any, ...] = args  # type: ignore[assignment]
                 async_memo_kwargs: dict[str, Any] = kwargs  # type: ignore[assignment]
@@ -1469,6 +1677,7 @@ class AsyncFunction(Function[P, R_co]):
                     context_entries = _collect_context_entries_from_stored(
                         env, stored_context_states
                     )
+                    state_result: StateMethodsResult | None = None
                     if state_methods or context_entries:
                         state_result = await _call_state_methods_async(
                             state_methods,
@@ -1485,11 +1694,24 @@ class AsyncFunction(Function[P, R_co]):
                             # Context states are re-collected fresh from fn_ctx
                             # below: re-execution may observe a different set
                             # of change-detection context fps than the stored entry.
-                        elif state_result.states_changed:
-                            guard.update_memo_states(
-                                state_result.new_states,
-                                state_result.new_context_states,
-                            )
+                    # Data dependencies the entry recorded (`use_data_dep`):
+                    # validated only when the states still allow a reuse.
+                    data_deps = (
+                        await _probe_data_deps_async(
+                            guard,
+                            parent_ctx._core_processor_ctx,
+                            where=_data_dep_where(self._any_fn),
+                        )
+                        if use_cache
+                        else None
+                    )
+                    if data_deps is not None and not data_deps.can_reuse:
+                        use_cache = False
+                    if use_cache and (
+                        (state_result is not None and state_result.states_changed)
+                        or (data_deps is not None and data_deps.states_changed)
+                    ):
+                        _refresh_hit_entry(guard, state_result, data_deps)
                     if use_cache:
                         _deadline_checkpoint()
                         parent_ctx._core_fn_call_ctx.join_child_memo(memo_fp)
@@ -1505,6 +1727,7 @@ class AsyncFunction(Function[P, R_co]):
                         # to the component entry regardless of modes — see the
                         # core method).
                         guard.join_cached_logic_deps(fn_ctx)
+                        guard.join_cached_data_deps(fn_ctx)
                         assert guard.cached_value is not None
                         return cast(
                             R_co,
@@ -1565,6 +1788,7 @@ class AsyncFunction(Function[P, R_co]):
     async def _execute(
         self,
         async_ctx: core.AsyncContext,
+        /,
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> R_co:
@@ -1585,24 +1809,39 @@ class AsyncFunction(Function[P, R_co]):
             self_obj = None
             actual_args = args
 
-        # Parse args based on mode
-        if self._batching:
-            if len(actual_args) < 1:
-                raise ValueError("Expected at least one input argument")
-            input_val = actual_args[0]
-            extra_args = tuple(actual_args[1:])
-            extra_kwargs = dict(kwargs)
-        else:
-            # Runner-only mode: wrap (args, kwargs) as single input
-            input_val = (actual_args, kwargs)
-            extra_args = ()
-            extra_kwargs = {}
+        if not self._batching:
+            # A runner's body serves one call, so it runs in this call's task, as
+            # the body of a function without a runner does.
+            runner = self._runner
+            assert runner is not None
+            bound_fn_obj = self.__get__(self_obj)
+            if self._orig_async_fn is not None:
+                result = await runner.run(
+                    bound_fn_obj._execute_orig_async_fn, *actual_args, **kwargs
+                )
+            else:
+                result = await runner.run_sync_fn(
+                    bound_fn_obj._execute_orig_sync_fn, *actual_args, **kwargs
+                )
+            _deadline_checkpoint()
+            return result  # type: ignore[no-any-return]
 
+        if len(actual_args) < 1:
+            raise ValueError("Expected at least one input argument")
+        input_val = actual_args[0]
+        extra_args = tuple(actual_args[1:])
+        extra_kwargs = dict(kwargs)
+
+        caller_ctx = _context_var.get(None)
         batcher_key, batcher = self._acquire_batcher(
-            async_ctx, self_obj, extra_args, extra_kwargs
+            async_ctx,
+            caller_ctx._env if caller_ctx is not None else None,
+            self_obj,
+            extra_args,
+            extra_kwargs,
         )
         try:
-            result = await batcher.run(input_val)
+            result = await batcher.run(_BatchCall(caller_ctx, input_val))
             _deadline_checkpoint()
         finally:
             self._release_batcher(batcher_key)
@@ -1614,11 +1853,11 @@ class AsyncFunction(Function[P, R_co]):
             raise result.error
         return result
 
-    async def _execute_orig_async_fn(self, *args: Any, **kwargs: Any) -> Any:
+    async def _execute_orig_async_fn(self, /, *args: Any, **kwargs: Any) -> Any:
         assert self._orig_async_fn is not None
         return await self._orig_async_fn(*args, **kwargs)
 
-    def _execute_orig_sync_fn(self, *args: Any, **kwargs: Any) -> Any:
+    def _execute_orig_sync_fn(self, /, *args: Any, **kwargs: Any) -> Any:
         assert self._orig_sync_fn is not None
         return self._orig_sync_fn(*args, **kwargs)
 
@@ -1630,7 +1869,7 @@ class AsyncFunction(Function[P, R_co]):
     ) -> AnyCallable[[list[Any]], list[R_co]]:
         """Create the batch execution function.
 
-        Always returns an async function (or sync for Batcher.new_sync).
+        Returns an async function, or a sync one for Batcher.new_sync.
         Handles both sync and async underlying functions.
         """
         if extra_kwargs is None:
@@ -1644,22 +1883,15 @@ class AsyncFunction(Function[P, R_co]):
                 if self._orig_async_fn is not None
                 else (bound_fn_obj._execute_orig_sync_fn, self._runner.run_sync_fn)
             )
-            if self._batching:
 
-                async def runner_batch_fn_async(inputs: list[Any]) -> list[R_co]:
-                    return await runner_run(  # type: ignore[no-any-return]
-                        batch_callable, inputs, *extra_args, **extra_kwargs
-                    )
-            else:
-
-                async def runner_batch_fn_async(inputs: list[Any]) -> list[R_co]:
-                    args, kwargs = inputs[0]
-                    return [await runner_run(batch_callable, *args, **kwargs)]  # type: ignore[arg-type]
+            async def runner_batch_fn_async(inputs: list[Any]) -> list[R_co]:
+                return await runner_run(  # type: ignore[no-any-return]
+                    batch_callable, inputs, *extra_args, **extra_kwargs
+                )
 
             return runner_batch_fn_async
 
         # No runner - use local closures (no pickling needed)
-        assert self._batching, "No runner and no batching"
 
         # User function is a batch function: list[T] -> list[R]
         if self_obj is None:
@@ -1695,13 +1927,13 @@ class AsyncFunction(Function[P, R_co]):
         """Whether this function uses batching or runner."""
         return self._batching or self._runner is not None
 
-    def _get_batcher_key(
+    def _get_batcher_group_key(
         self,
         self_obj: Any,
         extra_args: tuple[Any, ...],
         extra_kwargs: tuple[tuple[str, Any], ...],
     ) -> object:
-        """Key for batcher lookup (different from queue_id)."""
+        """Key of the `_BatcherGroup` for ``self_obj`` and these extra arguments."""
         if self_obj is not None:
             return (id(self._any_fn), id(self_obj), extra_args, extra_kwargs)
         else:
@@ -1710,12 +1942,20 @@ class AsyncFunction(Function[P, R_co]):
     def _acquire_batcher(
         self,
         async_ctx: core.AsyncContext,
+        env: Environment | None,
         self_obj: Any,
         extra_args: tuple[Any, ...] = (),
         extra_kwargs: dict[str, Any] | None = None,
-    ) -> tuple[object, core.Batcher[Any, R_co]]:
+    ) -> tuple[tuple[object, int | None], core.Batcher[Any, R_co]]:
         """Get or create the batcher for this function/self combination, and
-        mark one more in-flight call against it.
+        mark one more in-flight call against it. Only a batched function has
+        batchers.
+
+        ``env`` is the environment of the component the call is made in
+        (``None`` outside any component). A call shares a batch only with calls
+        made in components of the same environment, or, made outside any
+        component, only with other such calls: a batched body reads context
+        values from its calls' environment.
 
         The caller MUST pair this with `_release_batcher(batcher_key)` once its
         `batcher.run()` completes, so the batcher is dropped when idle.
@@ -1723,24 +1963,53 @@ class AsyncFunction(Function[P, R_co]):
         if extra_kwargs is None:
             extra_kwargs = {}
         extra_kwargs_key = tuple(sorted(extra_kwargs.items()))
-        batcher_key = self._get_batcher_key(self_obj, extra_args, extra_kwargs_key)
+        group_key = self._get_batcher_group_key(self_obj, extra_args, extra_kwargs_key)
+        env_id = id(env) if env is not None else None
         with self._batchers_lock:
-            slot = self._batchers.get(batcher_key, None)
+            group = self._batchers.get(group_key)
+            slot = group.by_env.get(env_id) if group is not None else None
             if slot is None:
-                slot = _BatcherSlot(
-                    self._create_batcher(async_ctx, self_obj, extra_args, extra_kwargs)
+                if group is not None:
+                    queue = group.queue
+                elif self._runner is not None:
+                    # Share the runner's queue, so the batches of every function
+                    # on the runner aggregate and run one after another.
+                    #
+                    # Known limitation: this serializes batches through the
+                    # shared queue, so concurrent batches cannot use multiple
+                    # GPUs. Fixing this requires a queue design that allows
+                    # partial batches to run in parallel — a trade-off between
+                    # batch size (GPU utilization) and parallelism (latency).
+                    # Tracked as future work.
+                    queue = self._runner.get_queue()
+                else:
+                    # The batchers of every environment share this queue, so
+                    # `max_in_flight` bounds the function's batches wherever
+                    # its calls come from.
+                    queue = core.BatchQueue()
+                batcher = self._create_batcher(
+                    async_ctx, queue, self_obj, extra_args, extra_kwargs
                 )
-                self._batchers[batcher_key] = slot
+                # Stored only once the batcher exists, so a failure above
+                # leaves nothing behind.
+                if group is None:
+                    group = self._batchers[group_key] = _BatcherGroup(queue)
+                slot = group.by_env[env_id] = _BatcherSlot(batcher)
             slot.in_flight += 1
-            return batcher_key, slot.batcher
+            return (group_key, env_id), slot.batcher
 
-    def _release_batcher(self, batcher_key: object) -> None:
-        """Mark one in-flight call done; drop the batcher once it goes idle."""
+    def _release_batcher(self, batcher_key: tuple[object, int | None]) -> None:
+        """Mark one in-flight call done; drop the batcher once it goes idle,
+        and its group once it holds no batcher."""
+        group_key, env_id = batcher_key
         with self._batchers_lock:
-            slot = self._batchers[batcher_key]
+            group = self._batchers[group_key]
+            slot = group.by_env[env_id]
             slot.in_flight -= 1
             if slot.in_flight == 0:
-                del self._batchers[batcher_key]
+                del group.by_env[env_id]
+                if not group.by_env:
+                    del self._batchers[group_key]
 
     def _resolve_rate_limiter(self, self_obj: Any) -> core.RateLimiter | None:
         """The limiter this batcher's batches take a token from: the one given
@@ -1761,6 +2030,7 @@ class AsyncFunction(Function[P, R_co]):
     def _create_batcher(
         self,
         async_ctx: core.AsyncContext,
+        queue: core.BatchQueue,
         self_obj: Any,
         extra_args: tuple[Any, ...],
         extra_kwargs: dict[str, Any],
@@ -1768,51 +2038,45 @@ class AsyncFunction(Function[P, R_co]):
         batch_runner_fn = self._create_batch_runner_fn(
             self_obj, extra_args, extra_kwargs
         )
-
-        # Batching mode: share the runner's queue so multiple calls aggregate
-        # into batches. Runner-only mode: use a fresh per-function queue — the
-        # GPUPool handles concurrency, the shared serialization queue would
-        # prevent multi-GPU parallelism.
-        #
-        # Known limitation: batching + runner still serializes batches through
-        # the shared queue, so concurrent batches cannot use multiple GPUs.
-        # Fixing this requires a queue design that allows partial batches to
-        # run in parallel — a trade-off between batch size (GPU utilization)
-        # and parallelism (latency). Tracked as future work.
-        if self._batching and self._runner is not None:
-            queue = self._runner.get_queue()
-        else:
-            queue = core.BatchQueue()
-
-        # When runner is specified without batching, use max_batch_size=1
-        # to process items individually.
         options = core.BatchingOptions(
-            max_batch_size=self._max_batch_size if self._batching else 1,
-            max_in_flight=self._max_in_flight if self._batching else None,
+            max_batch_size=self._max_batch_size,
+            max_in_flight=self._max_in_flight,
             rate_limiter=self._resolve_rate_limiter(self_obj),
         )
-        # Honor RetryWithSmallerBatch raised by the batch body: split the
-        # batch and retry the halves. Only meaningful in batching mode
-        # (runner-only batches always have exactly one item).
-        if self._batching:
-            if inspect.iscoroutinefunction(batch_runner_fn):
-                batch_runner_fn = wrap_batch_fn_async(batch_runner_fn)
-            else:
-                batch_runner_fn = wrap_batch_fn_sync(batch_runner_fn)  # type: ignore[arg-type]
+        propagate = self._logic_tracking == "full"
+        # RetryWithSmallerBatch raised by the body splits the batch and retries
+        # the halves, each under a frame joined into its own calls only. The
+        # failed attempt's frame is still joined into every call it served, so
+        # what it read can only invalidate more, never less.
         if inspect.iscoroutinefunction(batch_runner_fn):
-            return core.Batcher.new_async(queue, options, batch_runner_fn, async_ctx)
-        else:
-            return core.Batcher.new_sync(
-                queue,
-                options,
-                batch_runner_fn,  # type: ignore[arg-type]
-                async_ctx,
+            async_body = batch_runner_fn
+
+            async def run_async(calls: list[_BatchCall]) -> list[Any]:
+                with _batch_body_frame(
+                    calls, propagate_children_fn_logic=propagate
+                ) as items:
+                    return await async_body(items)  # type: ignore[no-any-return]
+
+            return core.Batcher.new_async(
+                queue, options, wrap_batch_fn_async(run_async), async_ctx
             )
+        sync_body = batch_runner_fn
+
+        def run_sync(calls: list[_BatchCall]) -> list[Any]:
+            with _batch_body_frame(
+                calls, propagate_children_fn_logic=propagate
+            ) as items:
+                return sync_body(items)  # type: ignore[return-value]
+
+        return core.Batcher.new_sync(
+            queue, options, wrap_batch_fn_sync(run_sync), async_ctx
+        )
 
     def _core_processor(
         self,
         env: Environment,
         path: core.StablePath,
+        /,
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> core.ComponentProcessor[R_co]:
@@ -1843,61 +2107,12 @@ class AsyncFunction(Function[P, R_co]):
                 prefix_args=(path,),
             )
 
-        # See SyncFunction._core_processor for rationale on the attachment
-        # condition — avoids a Python callback round-trip on every cache miss
-        # when neither positional nor context state validation is needed.
-        #
-        # TODO(future simplification): same as SyncFunction — make this
-        # handler cache-hit-only by pre-computing initial states at
-        # _core_processor time. See specs/memo_validation/spec.md.
-        state_handler: Callable[..., Coroutine[Any, Any, Any]] | None = None
-        if memo_fp is not None and (
-            state_methods or env.context_provider.has_any_context_state_fns()
-        ):
-            captured = state_methods
-
-            async def _state_handler(
-                comp_ctx: core.ComponentProcessorContext,
-                positional_stored: list[Any] | None,
-                context_stored: dict[core.Fingerprint, list[Any]] | None,
-            ) -> StateMethodsResult:
-                # See SyncFunction._core_processor for the rationale on the
-                # cache-hit vs cache-miss split.
-                with _enter_component_context(env, path, comp_ctx):
-                    if context_stored is not None:
-                        context_entries = _collect_context_entries_from_stored(
-                            env, context_stored
-                        )
-                        validated = await _call_state_methods_async(
-                            captured,
-                            positional_stored,
-                            context_entries=context_entries,
-                            context_stored=context_stored,
-                        )
-                        if validated.recollect and not validated.can_reuse:
-                            raise ValueError(
-                                "MemoStateOutcome.recollect_after_run is supported "
-                                "for memoized functions, not for memoized components"
-                            )
-                        return validated
-                    # TODO(future simplification): this branch is pure data
-                    # collection; should move out of the handler.
-                    new_context = comp_ctx.initial_context_memo_states()
-                    if captured:
-                        positional_result = await _call_state_methods_async(
-                            captured, None
-                        )
-                        new_positional = positional_result.new_states
-                    else:
-                        new_positional = []
-                    return StateMethodsResult(
-                        new_states=new_positional,
-                        new_context_states=new_context,
-                        can_reuse=True,
-                        states_changed=False,
-                    )
-
-            state_handler = _state_handler
+        # See SyncFunction._core_processor: attached for every memoized component.
+        state_handling = (
+            _make_component_state_handling(env, path, state_methods)
+            if memo_fp is not None
+            else None
+        )
 
         propagate = self._logic_tracking == "full"
         if self._is_scheduled:
@@ -1911,7 +2126,7 @@ class AsyncFunction(Function[P, R_co]):
                 self._processor_info,
                 memo_fp,
                 self._logic_fp,
-                state_handler,
+                state_handling,
                 propagate_children_fn_logic=propagate,
                 deadline_context=deadline_context,
             )
@@ -1927,7 +2142,7 @@ class AsyncFunction(Function[P, R_co]):
                 self._processor_info,
                 memo_fp,
                 self._logic_fp,
-                state_handler,
+                state_handling,
                 propagate_children_fn_logic=propagate,
                 deadline_context=deadline_context,
             )
@@ -1942,7 +2157,7 @@ class AsyncFunction(Function[P, R_co]):
             self._processor_info,
             memo_fp,
             self._logic_fp,
-            state_handler,
+            state_handling,
             propagate_children_fn_logic=propagate,
             deadline_context=deadline_context,
         )
@@ -2148,7 +2363,8 @@ class _FunctionDecorator:
                 string or model identifier. The value is canonicalized via the
                 memoization-key pipeline (see
                 :doc:`/advanced_topics/memoization_keys` for the full contract,
-                including ``__coco_memo_key__()`` and registered key functions)
+                including ``__coco_memo_key__()``, registered memo key functions,
+                stable type IDs, and built-in handling)
                 and folded into the function's logic fingerprint; when the
                 canonical form changes, memoized results are invalidated and
                 the change propagates to callers according to ``logic_tracking``

@@ -200,7 +200,7 @@ impl AcquisitionState {
     }
 
     fn wake_task(&self) {
-        let scheduled = Python::attach(|py| -> PyResult<()> {
+        let scheduled = py_attach(|py| -> PyResult<()> {
             // Left in place rather than taken: the pool's future also wakes itself after a
             // poll (`FuturesUnordered` does), and a later wake must still find this future
             // to notice a closed loop.

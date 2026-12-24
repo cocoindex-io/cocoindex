@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -10,7 +12,7 @@ import pytest
 import cocoindex as coco
 
 from tests import common
-from tests.common.target_states import GlobalDictTarget, DictDataWithPrev
+from tests.common.target_states import AtMost, GlobalDictTarget, DictDataWithPrev
 
 coco_env = common.create_test_env(__file__)
 
@@ -455,6 +457,224 @@ def test_live_component_incremental_update() -> None:
     assert GlobalDictTarget.store.data["new_key"].data == 99
 
 
+# ----------------------------------------------------------------------------
+# `update()` before any `update_full()`
+#
+# A live component has no Build of its own at mount time, so its existence
+# row is written at mount (`MountLivePending::complete`). Without it, the
+# first `update()` child's eager upsert fills the live component's path in
+# as a Directory, and the parent's commit — seeing Directory -> Component —
+# tombstones every child mounted so far.
+# ----------------------------------------------------------------------------
+
+
+def _stored() -> dict[str, int]:
+    return {k: v.data for k, v in GlobalDictTarget.store.data.items()}
+
+
+class _UpdateOnlyLiveComponent:
+    """LiveComponent that only ever calls `update()`, never `update_full()`.
+
+    The shape of a watch-only feed (e.g. a message-queue source).
+    """
+
+    async def process(self) -> None:
+        pass
+
+    async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+        for key, value in _source_data.items():
+            handle = await operator.update(
+                coco.component_subpath(key), _declare_item, key, value
+            )
+            await handle.ready()
+        await operator.mark_ready()
+
+
+def test_live_component_update_before_any_update_full_keeps_children() -> None:
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("live"), _UpdateOnlyLiveComponent)
+
+    app = coco.App(
+        coco.AppConfig(name="test_live_update_only_first_run", environment=coco_env),
+        _main,
+    )
+
+    # Run 1 (live mode): children added by `update()` before any `update_full()`
+    # survive the parent's first commit, and are never deleted along the way.
+    _source_data.update(a=1, b=2)
+    GlobalDictTarget.store.metrics.clear()
+    app.update_blocking(live=True)
+    assert _stored() == {"a": 1, "b": 2}
+    assert GlobalDictTarget.store.metrics.collect() == {"sink": AtMost(2), "upsert": 2}
+
+    # Run 2 (one-shot): only `c` is sent. Without a full scan nothing is
+    # reconciled away, so the earlier children stay.
+    _source_data.clear()
+    _source_data.update(c=3)
+    GlobalDictTarget.store.metrics.clear()
+    app.update_blocking()
+    assert _stored() == {"a": 1, "b": 2, "c": 3}
+    assert GlobalDictTarget.store.metrics.collect() == {"sink": AtMost(1), "upsert": 1}
+
+
+def test_live_component_update_only_unmounted_on_next_run_is_gcd() -> None:
+    """The row written at mount is what makes the live component discoverable
+    to its parent's reconciliation: when a later run no longer mounts it, the
+    children it added with `update()` are cleaned up along with it."""
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    mount_live = True
+
+    async def _main() -> None:
+        if mount_live:
+            await coco.mount(coco.component_subpath("live"), _UpdateOnlyLiveComponent)
+
+    app = coco.App(
+        coco.AppConfig(name="test_live_update_only_gc", environment=coco_env),
+        _main,
+    )
+    _source_data.update(a=1, b=2)
+    app.update_blocking(live=True)
+    assert _stored() == {"a": 1, "b": 2}
+
+    mount_live = False
+    GlobalDictTarget.store.metrics.clear()
+    app.update_blocking()
+    assert _stored() == {}
+    assert GlobalDictTarget.store.metrics.collect() == {"sink": AtMost(2), "delete": 2}
+
+
+async def _parent_of_update_only_live() -> None:
+    """Non-live parent that mounts the live component below a Directory
+    segment, i.e. at `/parent/src/live`."""
+    await coco.mount(coco.component_subpath("src", "live"), _UpdateOnlyLiveComponent)
+
+
+def test_live_component_update_only_under_nonroot_parent_and_directory() -> None:
+    """The mount-time write covers the ancestor chain too: `src` as a
+    Directory under the (non-root) parent, then `live` as a Component."""
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data.update(a=1, b=2)
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("parent"), _parent_of_update_only_live)
+
+    app = coco.App(
+        coco.AppConfig(name="test_live_update_only_nested_path", environment=coco_env),
+        _main,
+    )
+    GlobalDictTarget.store.metrics.clear()
+    app.update_blocking(live=True)
+    assert _stored() == {"a": 1, "b": 2}
+    assert GlobalDictTarget.store.metrics.collect() == {"sink": AtMost(2), "upsert": 2}
+
+
+class _OuterUpdateOnlyWithInnerLive:
+    """Outer live component that never calls `update_full()` and mounts an
+    update-only inner live component via `operator.update(LiveCompClass)`."""
+
+    async def process(self) -> None:
+        pass
+
+    async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+        handle = await operator.update(
+            coco.component_subpath("inner"), _UpdateOnlyLiveComponent
+        )
+        await handle.ready()
+        await operator.mark_ready()
+
+
+def test_live_component_nested_update_only_live_keeps_children() -> None:
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data.update(a=1, b=2)
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("outer"), _OuterUpdateOnlyWithInnerLive)
+
+    app = coco.App(
+        coco.AppConfig(name="test_live_nested_update_only", environment=coco_env),
+        _main,
+    )
+    GlobalDictTarget.store.metrics.clear()
+    app.update_blocking(live=True)
+    assert _stored() == {"a": 1, "b": 2}
+    assert GlobalDictTarget.store.metrics.collect() == {"sink": AtMost(2), "upsert": 2}
+
+
+def test_live_component_update_only_preview_plans_without_applying() -> None:
+    """A preview of an update-only live component plans its children's
+    upserts, applies nothing, and leaves no state behind for the real run."""
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data.update(a=1, b=2)
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("live"), _UpdateOnlyLiveComponent)
+
+    app = coco.App(
+        coco.AppConfig(name="test_live_update_only_preview", environment=coco_env),
+        _main,
+    )
+    GlobalDictTarget.store.metrics.clear()
+    actions = app.update_blocking(preview=True)
+    assert isinstance(actions, list)
+    assert len(actions) == 2
+    assert GlobalDictTarget.store.data == {}
+    assert GlobalDictTarget.store.metrics.collect() == {}
+
+    app.update_blocking()
+    assert _stored() == {"a": 1, "b": 2}
+    assert GlobalDictTarget.store.metrics.collect() == {"sink": AtMost(2), "upsert": 2}
+
+
+class _WatchOnlyFeed:
+    """A `LiveMapFeed` with `watch()` only: the message-queue source shape."""
+
+    async def watch(
+        self, subscriber: coco.LiveMapSubscriber[coco.StableKey, tuple[str, int]]
+    ) -> None:
+        for key, value in _source_data.items():
+            handle = await subscriber.update(key, (key, value))
+            await handle.ready()
+        await subscriber.mark_ready()
+
+
+def _declare_feed_item(item: tuple[str, int]) -> None:
+    coco.declare_target_state(GlobalDictTarget.target_state(item[0], item[1]))
+
+
+def test_mount_each_watch_only_feed_keeps_items_across_runs() -> None:
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data.update(a=1, b=2)
+
+    async def _main() -> None:
+        await coco.mount_each(_declare_feed_item, _WatchOnlyFeed())
+
+    app = coco.App(
+        coco.AppConfig(name="test_mount_each_watch_only_feed", environment=coco_env),
+        _main,
+    )
+    GlobalDictTarget.store.metrics.clear()
+    app.update_blocking(live=True)
+    assert _stored() == {"a": 1, "b": 2}
+    assert GlobalDictTarget.store.metrics.collect() == {"sink": AtMost(2), "upsert": 2}
+
+    # Restart: the feed only delivers `c`. There is no scan to reconcile
+    # against, so the items from the first run stay.
+    _source_data.clear()
+    _source_data.update(c=3)
+    GlobalDictTarget.store.metrics.clear()
+    app.update_blocking(live=True)
+    assert _stored() == {"a": 1, "b": 2, "c": 3}
+    assert GlobalDictTarget.store.metrics.collect() == {"sink": AtMost(1), "upsert": 1}
+
+
 class _IncrementalDeleteDirectLiveComponent:
     """LiveComponent that tests direct deletion via operator.delete().
 
@@ -500,6 +720,51 @@ def test_live_component_incremental_delete_direct() -> None:
     assert "b" not in GlobalDictTarget.store.data
 
 
+class _CreateThenDeleteAtOnceLiveComponent:
+    """Issues an update and a delete of the same new child without awaiting
+    the update first, for many children."""
+
+    async def process(self) -> None:
+        pass
+
+    async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+        await operator.update_full()
+        handles = []
+        for i in range(50):
+            key = f"tmp{i}"
+            handles.append(
+                await operator.update(
+                    coco.component_subpath(key), _declare_item, key, i
+                )
+            )
+            handles.append(await operator.delete(coco.component_subpath(key)))
+        for handle in handles:
+            await handle.ready()
+        await operator.mark_ready()
+
+
+def test_live_component_delete_right_after_update_leaves_nothing() -> None:
+    """A delete issued while the same child's update is already running wins:
+    the update's target state does not survive it."""
+    GlobalDictTarget.store.clear()
+
+    async def _main() -> None:
+        await coco.mount(
+            coco.component_subpath("live"), _CreateThenDeleteAtOnceLiveComponent
+        )
+
+    app = coco.App(
+        coco.AppConfig(
+            name="test_live_delete_right_after_update", environment=coco_env
+        ),
+        _main,
+    )
+    app.update_blocking(live=True)
+
+    survivors = [k for k in GlobalDictTarget.store.data if str(k).startswith("tmp")]
+    assert survivors == []
+
+
 class _DeleteOnRequestLiveComponent:
     """Mounts a child per source key; deletes child "b" through
     operator.delete() when `delete_b` is set."""
@@ -519,9 +784,9 @@ class _DeleteOnRequestLiveComponent:
 
 
 def test_live_component_delete_in_preview_applies_nothing() -> None:
-    """In a preview, operator.delete() neither deletes the child nor leaves a
-    tombstone, and (like the deletes of components an update no longer mounts)
-    it is not previewed: the next real update keeps the child."""
+    """In a preview, operator.delete() plans the deletion of the child's target
+    states, but neither deletes the child nor leaves a tombstone: the next real
+    update keeps the child."""
     GlobalDictTarget.store.clear()
     _source_data.clear()
     _DeleteOnRequestLiveComponent.delete_b = False
@@ -547,8 +812,11 @@ def test_live_component_delete_in_preview_applies_nothing() -> None:
         actions = app.update_blocking(preview=True)
     finally:
         _DeleteOnRequestLiveComponent.delete_b = False
-    # Neither applied nor planned.
-    assert actions == []
+    # Planned, not applied.
+    assert actions is not None
+    assert [(key, coco.is_non_existence(value)) for key, value in actions] == [
+        ("b", True)
+    ]
     assert set(GlobalDictTarget.store.data) == {"a", "b"}
     assert GlobalDictTarget.store.metrics.collect() == {}
 
@@ -1562,6 +1830,707 @@ async def test_live_component_global_cancel_terminates_update() -> None:
         if not result_task.done():
             result_task.cancel()
         _core.reset_global_cancellation()
+
+
+@pytest.mark.asyncio
+async def test_catch_up_update_beside_running_live_update() -> None:
+    """A catch-up `app.update()` while the same app's live update runs does
+    its work and leaves the live incarnation running: its `process_live` is
+    not cancelled, and its operator still applies updates afterwards."""
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data["a"] = 1
+
+    # `process_live` runs on the environment's loop, not the test's: signal
+    # across them with thread-safe events, polled.
+    started = threading.Event()
+    cancelled = threading.Event()
+    go = threading.Event()
+    applied = threading.Event()
+
+    async def _wait(event: threading.Event) -> None:
+        for _ in range(1000):
+            if event.is_set():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("timed out")
+
+    class _Live:
+        async def process(self) -> None:
+            _declare_source_entries()
+
+        async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+            await operator.update_full()
+            # In catch-up mode `mark_ready` ends `process_live` here.
+            await operator.mark_ready()
+            started.set()
+            try:
+                await _wait(go)
+                handle = await operator.update(
+                    coco.component_subpath("late"), _declare_item, "late", 7
+                )
+                await handle.ready()
+                applied.set()
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("live"), _Live)
+
+    app = coco.App(
+        coco.AppConfig(name="test_catch_up_beside_live", environment=coco_env),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait(started)
+        _source_data["b"] = 2
+        await asyncio.wait_for(app.update().result(), timeout=10.0)
+        assert "b" in GlobalDictTarget.store.data
+        assert not cancelled.is_set(), "the catch-up update cancelled the live one"
+
+        go.set()
+        await _wait(applied)
+        assert "late" in GlobalDictTarget.store.data
+    finally:
+        try:
+            await app.drop()
+        finally:
+            live_task.cancel()
+            try:
+                await live_task
+            except BaseException:
+                pass
+
+
+@pytest.mark.asyncio
+async def test_live_update_during_catch_up_is_not_reconciled_away() -> None:
+    """A live `operator.update()` that lands while a catch-up update beside
+    it works from a source listing taken before the update must survive the
+    catch-up's commit: it queues behind the catch-up's `update_full` and is
+    applied after it, instead of being applied first and then reconciled
+    away."""
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data["a"] = 1
+
+    calls = {"n": 0}
+    started = threading.Event()
+    catch_up_listed = threading.Event()
+    release_catch_up = threading.Event()
+    applied = threading.Event()
+
+    async def _wait(event: threading.Event) -> None:
+        for _ in range(1000):
+            if event.is_set():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("timed out")
+
+    class _Live:
+        async def process(self) -> None:
+            calls["n"] += 1
+            snapshot = dict(_source_data)
+            if calls["n"] == 2:  # the catch-up update's process()
+                catch_up_listed.set()
+                await _wait(release_catch_up)
+            for key, value in snapshot.items():
+                await coco.mount(coco.component_subpath(key), _declare_item, key, value)
+
+        async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+            await operator.update_full()
+            await operator.mark_ready()
+            if calls["n"] != 1:
+                return
+            started.set()
+            await _wait(catch_up_listed)
+            _source_data["x"] = 9
+            handle = await operator.update(
+                coco.component_subpath("x"), _declare_item, "x", 9
+            )
+            await handle.ready()
+            applied.set()
+            await asyncio.Event().wait()
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("live"), _Live)
+
+    app = coco.App(
+        coco.AppConfig(name="test_live_update_during_catch_up", environment=coco_env),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait(started)
+        catch_up = asyncio.create_task(app.update().result())
+        await _wait(catch_up_listed)
+        # Give the live update a moment to reach the engine.
+        await asyncio.sleep(0.3)
+        release_catch_up.set()
+        await asyncio.wait_for(catch_up, timeout=10.0)
+        await _wait(applied)
+        assert "x" in GlobalDictTarget.store.data
+    finally:
+        release_catch_up.set()
+        try:
+            await app.drop()
+        finally:
+            live_task.cancel()
+            try:
+                await live_task
+            except BaseException:
+                pass
+
+
+# ============================================================================
+# Deleting a live component
+#
+# A deleted live component stops: its `process_live` is cancelled, so nothing
+# it would do afterwards declares the deleted target states again. A cycle of
+# it that had already started either commits before the delete or finds the
+# component gone. `process_live` runs on the environment's loop, not the
+# test's, so the tests signal across them with thread-safe events, polled.
+# ============================================================================
+
+
+async def _wait_until(event: threading.Event) -> None:
+    for _ in range(1000):
+        if event.is_set():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out")
+
+
+async def _wait_for_stored(expected: dict[str, int]) -> None:
+    for _ in range(1000):
+        if _stored() == expected:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"timed out: {_stored()} != {expected}")
+
+
+class _Signals:
+    def __init__(self) -> None:
+        self.go = threading.Event()
+        self.cancelled = threading.Event()
+
+
+_signals: dict[str, _Signals] = {}
+
+
+class _LiveWithLateItem:
+    """Declares its key; mounts one more item through an op once `go` is set."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+    async def process(self) -> None:
+        _declare_item(self.key, 1)
+
+    async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+        await operator.update_full()
+        await operator.mark_ready()
+        try:
+            await _wait_until(_signals[self.key].go)
+            handle = await operator.update(
+                coco.component_subpath("late"), _declare_item, f"{self.key}.late", 2
+            )
+            await handle.ready()
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            _signals[self.key].cancelled.set()
+            raise
+
+
+async def _mount_live_with_late_item(key: str) -> None:
+    await coco.mount(coco.component_subpath("live"), _LiveWithLateItem, key)
+
+
+async def _stop_live_update(
+    app: coco.App[Any, Any], live_task: asyncio.Task[Any]
+) -> None:
+    try:
+        await app.drop()
+    finally:
+        live_task.cancel()
+        try:
+            await live_task
+        except BaseException:
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("under_plain_component", [False, True])
+async def test_live_component_no_longer_mounted_stops(
+    under_plain_component: bool,
+) -> None:
+    """A live component that its parent's next cycle no longer mounts (or that
+    is under a component it no longer mounts) is deleted, and stops: its
+    `process_live` is cancelled, and nothing it would do next comes back."""
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data.update(a=1, b=2)
+    _signals.clear()
+    _signals.update(a=_Signals(), b=_Signals())
+    rerun = threading.Event()
+    reran = threading.Event()
+
+    class _Parent:
+        async def process(self) -> None:
+            for key in _source_data:
+                if under_plain_component:
+                    await coco.mount(
+                        coco.component_subpath(key), _mount_live_with_late_item, key
+                    )
+                else:
+                    await coco.mount(
+                        coco.component_subpath(key), _LiveWithLateItem, key
+                    )
+
+        async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+            await operator.update_full()
+            await operator.mark_ready()
+            await _wait_until(rerun)
+            await operator.update_full()
+            reran.set()
+            await asyncio.Event().wait()
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("parent"), _Parent)
+
+    app = coco.App(
+        coco.AppConfig(
+            name=f"test_live_no_longer_mounted_stops_{under_plain_component}",
+            environment=coco_env,
+        ),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait_for_stored({"a": 1, "b": 1})
+        del _source_data["b"]
+        rerun.set()
+        await _wait_until(reran)
+        assert _stored() == {"a": 1}
+        await _wait_until(_signals["b"].cancelled)
+
+        # The re-mounted "a" (a new incarnation) still acts; the deleted "b" not.
+        _signals["b"].go.set()
+        _signals["a"].go.set()
+        await _wait_for_stored({"a": 1, "a.late": 2})
+    finally:
+        await _stop_live_update(app, live_task)
+
+
+@pytest.mark.asyncio
+async def test_live_item_a_feed_deletes_stops() -> None:
+    """A live item that its live feed deletes stops: its `process_live` is
+    cancelled, and nothing it would do next comes back."""
+    GlobalDictTarget.store.clear()
+    _signals.clear()
+    _signals.update(a=_Signals(), b=_Signals())
+    delete_b = threading.Event()
+    deleted_b = threading.Event()
+
+    class _Feed:
+        def __aiter__(self) -> AsyncIterator[tuple[str, str]]:
+            async def _items() -> AsyncIterator[tuple[str, str]]:
+                for key in ("a", "b"):
+                    yield key, key
+
+            return _items()
+
+        async def watch(self, subscriber: coco.LiveMapSubscriber[str, str]) -> None:
+            await subscriber.update_all()
+            await subscriber.mark_ready()
+            await _wait_until(delete_b)
+            await (await subscriber.delete("b")).ready()
+            deleted_b.set()
+            await asyncio.Event().wait()
+
+    async def _main() -> None:
+        await coco.mount_each(
+            coco.component_subpath("items"), _LiveWithLateItem, _Feed()
+        )
+
+    app = coco.App(
+        coco.AppConfig(
+            name="test_live_item_a_feed_deletes_stops", environment=coco_env
+        ),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait_for_stored({"a": 1, "b": 1})
+        delete_b.set()
+        await _wait_until(deleted_b)
+        assert _stored() == {"a": 1}
+        await _wait_until(_signals["b"].cancelled)
+
+        _signals["b"].go.set()
+        _signals["a"].go.set()
+        await _wait_for_stored({"a": 1, "a.late": 2})
+    finally:
+        await _stop_live_update(app, live_task)
+
+
+@pytest.mark.asyncio
+async def test_live_item_deleted_then_updated_keeps_running() -> None:
+    """A live item that its feed deletes and then updates again runs on: the
+    update comes after the delete, so the delete removes nothing it mounts."""
+    GlobalDictTarget.store.clear()
+    _signals.clear()
+    _signals.update(a=_Signals(), b=_Signals())
+    replace_b = threading.Event()
+    replaced_b = threading.Event()
+
+    class _Feed:
+        def __aiter__(self) -> AsyncIterator[tuple[str, str]]:
+            async def _items() -> AsyncIterator[tuple[str, str]]:
+                for key in ("a", "b"):
+                    yield key, key
+
+            return _items()
+
+        async def watch(self, subscriber: coco.LiveMapSubscriber[str, str]) -> None:
+            await subscriber.update_all()
+            await subscriber.mark_ready()
+            await _wait_until(replace_b)
+            # The second delete queues behind the first.
+            await subscriber.delete("b")
+            await subscriber.delete("b")
+            await (await subscriber.update("b", "b")).ready()
+            replaced_b.set()
+            await asyncio.Event().wait()
+
+    async def _main() -> None:
+        await coco.mount_each(
+            coco.component_subpath("items"), _LiveWithLateItem, _Feed()
+        )
+
+    app = coco.App(
+        coco.AppConfig(
+            name="test_live_item_deleted_then_updated", environment=coco_env
+        ),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait_for_stored({"a": 1, "b": 1})
+        replace_b.set()
+        await _wait_until(replaced_b)
+
+        _signals["b"].go.set()
+        await _wait_for_stored({"a": 1, "b": 1, "b.late": 2})
+    finally:
+        await _stop_live_update(app, live_task)
+
+
+@pytest.mark.asyncio
+async def test_preview_of_a_live_component_delete_leaves_it_running() -> None:
+    """A preview plans the delete of a live component its parent no longer
+    mounts, and the live update's component keeps running."""
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data.update(a=1, b=2)
+    _signals.clear()
+    _signals.update(a=_Signals(), b=_Signals())
+
+    class _Parent:
+        async def process(self) -> None:
+            for key in _source_data:
+                await coco.mount(coco.component_subpath(key), _LiveWithLateItem, key)
+
+        async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+            await operator.update_full()
+            await operator.mark_ready()
+            await asyncio.Event().wait()
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("parent"), _Parent)
+
+    app = coco.App(
+        coco.AppConfig(
+            name="test_preview_of_a_live_component_delete", environment=coco_env
+        ),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait_for_stored({"a": 1, "b": 1})
+        del _source_data["b"]
+        actions = await app.update(preview=True)
+        assert actions is not None
+        assert ("b", True) in [
+            (key, coco.is_non_existence(value)) for key, value in actions
+        ]
+        assert _stored() == {"a": 1, "b": 1}
+
+        _signals["b"].go.set()
+        await _wait_for_stored({"a": 1, "b": 1, "b.late": 2})
+        assert not _signals["b"].cancelled.is_set()
+    finally:
+        await _stop_live_update(app, live_task)
+
+
+@pytest.mark.asyncio
+async def test_live_cycle_started_before_its_delete_restores_nothing() -> None:
+    """Cycles that had started when their live component was deleted do not
+    bring the deleted target state back: the delete waits for the cycle that
+    holds the component, and the one after it gives up."""
+    GlobalDictTarget.store.clear()
+    in_first_cycle = threading.Event()
+    release_first_cycle = threading.Event()
+    second_cycle_started = threading.Event()
+    cycles_done = threading.Event()
+    delete_b = threading.Event()
+    deleted_b = threading.Event()
+
+    class _Item:
+        def __init__(self, key: str) -> None:
+            self.key = key
+            self.cycles = 0
+
+        async def process(self) -> None:
+            _declare_item(self.key, 1)
+            self.cycles += 1
+            if self.key == "b" and self.cycles == 2:
+                in_first_cycle.set()
+                await _wait_until(release_first_cycle)
+
+        async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+            await operator.update_full()
+            await operator.mark_ready()
+            if self.key != "b":
+                await asyncio.Event().wait()
+            # The first cycle holds the component; the second waits behind it.
+            first = asyncio.ensure_future(operator.update_full())
+            await _wait_until(in_first_cycle)
+            second = asyncio.ensure_future(operator.update_full())
+            # The delete cancels this coroutine, so code after the `gather`
+            # may never run; the callback runs either way.
+            second.add_done_callback(lambda _: cycles_done.set())
+            second_cycle_started.set()
+            await asyncio.gather(first, second, return_exceptions=True)
+            await asyncio.Event().wait()
+
+    class _Feed:
+        def __aiter__(self) -> AsyncIterator[tuple[str, str]]:
+            async def _items() -> AsyncIterator[tuple[str, str]]:
+                for key in ("a", "b"):
+                    yield key, key
+
+            return _items()
+
+        async def watch(self, subscriber: coco.LiveMapSubscriber[str, str]) -> None:
+            await subscriber.update_all()
+            await subscriber.mark_ready()
+            await _wait_until(delete_b)
+            handle = await subscriber.delete("b")
+            # Let the delete queue behind the first cycle before it ends.
+            await asyncio.sleep(0.3)
+            release_first_cycle.set()
+            await handle.ready()
+            deleted_b.set()
+            await asyncio.Event().wait()
+
+    async def _main() -> None:
+        await coco.mount_each(coco.component_subpath("items"), _Item, _Feed())
+
+    app = coco.App(
+        coco.AppConfig(
+            name="test_live_cycle_started_before_its_delete", environment=coco_env
+        ),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait_until(second_cycle_started)
+        await asyncio.sleep(0.2)
+        delete_b.set()
+        await _wait_until(deleted_b)
+        # The second cycle runs, or gives up, once the delete releases the
+        # component.
+        await _wait_until(cycles_done)
+        assert _stored() == {"a": 1}
+    finally:
+        await _stop_live_update(app, live_task)
+
+
+@pytest.mark.asyncio
+async def test_live_cycle_past_its_check_mounting_a_new_child_restores_nothing() -> (
+    None
+):
+    """A cycle already past its check when its live component is deleted, which
+    then mounts a child for the first time, does not bring the component back
+    through that child: the delete still removes every child."""
+    GlobalDictTarget.store.clear()
+    in_cycle = threading.Event()
+    release_cycle = threading.Event()
+    cycle_done = threading.Event()
+    delete_b = threading.Event()
+    deleted_b = threading.Event()
+
+    class _Item:
+        def __init__(self, key: str) -> None:
+            self.key = key
+            self.cycles = 0
+
+        async def process(self) -> None:
+            _declare_item(self.key, 1)
+            await coco.mount(
+                coco.component_subpath("old"), _declare_item, f"{self.key}.old", 1
+            )
+            self.cycles += 1
+            if self.key == "b" and self.cycles == 2:
+                in_cycle.set()
+                await _wait_until(release_cycle)
+                await coco.mount(
+                    coco.component_subpath("new"), _declare_item, f"{self.key}.new", 1
+                )
+
+        async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+            await operator.update_full()
+            await operator.mark_ready()
+            if self.key == "b":
+                cycle = asyncio.ensure_future(operator.update_full())
+                # The delete cancels this coroutine; the callback runs anyway.
+                cycle.add_done_callback(lambda _: cycle_done.set())
+            await asyncio.Event().wait()
+
+    class _Feed:
+        def __aiter__(self) -> AsyncIterator[tuple[str, str]]:
+            async def _items() -> AsyncIterator[tuple[str, str]]:
+                for key in ("a", "b"):
+                    yield key, key
+
+            return _items()
+
+        async def watch(self, subscriber: coco.LiveMapSubscriber[str, str]) -> None:
+            await subscriber.update_all()
+            await subscriber.mark_ready()
+            await _wait_until(delete_b)
+            handle = await subscriber.delete("b")
+            # Let the delete remove "b"'s entry before the cycle mounts "new".
+            await asyncio.sleep(0.3)
+            release_cycle.set()
+            await handle.ready()
+            deleted_b.set()
+            await asyncio.Event().wait()
+
+    async def _main() -> None:
+        await coco.mount_each(coco.component_subpath("items"), _Item, _Feed())
+
+    app = coco.App(
+        coco.AppConfig(
+            name="test_live_cycle_past_its_check_mounting_a_new_child",
+            environment=coco_env,
+        ),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait_until(in_cycle)
+        delete_b.set()
+        await _wait_until(deleted_b)
+        await _wait_until(cycle_done)
+        assert _stored() == {"a": 1, "a.old": 1}
+    finally:
+        await _stop_live_update(app, live_task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["update", "delete"])
+async def test_delete_of_a_live_component_with_an_op_waiting_for_a_token(
+    op: str,
+) -> None:
+    """A live component deleted while its op waits for an in-flight token
+    stops the op instead of draining it: the deleting commit holds the only
+    token, so the op would wait for the commit and the commit for the drain."""
+    GlobalDictTarget.store.clear()
+    _source_data.clear()
+    _source_data.update(b=1)
+    rerun = threading.Event()
+    in_rerun = threading.Event()
+    op_submitted = threading.Event()
+    rerun_seconds: list[float] = []
+
+    class _Child:
+        async def process(self) -> None:
+            _declare_item("b", 1)
+
+        async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+            await operator.update_full()
+            await operator.mark_ready()
+            await _wait_until(in_rerun)
+
+            async def _late() -> None:
+                try:
+                    if op == "update":
+                        handle = await operator.update(
+                            coco.component_subpath("late"), _declare_item, "b.late", 2
+                        )
+                    else:
+                        handle = await operator.delete(coco.component_subpath("late"))
+                    await handle.ready()
+                except Exception:
+                    pass
+
+            asyncio.ensure_future(_late())
+            op_submitted.set()
+            await asyncio.Event().wait()
+
+    class _Parent:
+        def __init__(self) -> None:
+            self.cycles = 0
+
+        async def process(self) -> None:
+            self.cycles += 1
+            if self.cycles == 2:
+                # This cycle holds the only token; the child's op waits for it.
+                in_rerun.set()
+                await _wait_until(op_submitted)
+                await asyncio.sleep(0.2)
+            for key in _source_data:
+                await coco.mount(coco.component_subpath(key), _Child)
+
+        async def process_live(self, operator: coco.LiveComponentOperator) -> None:
+            await operator.update_full()
+            await operator.mark_ready()
+            await _wait_until(rerun)
+            start = time.monotonic()
+            await operator.update_full()
+            rerun_seconds.append(time.monotonic() - start)
+            await asyncio.Event().wait()
+
+    async def _main() -> None:
+        await coco.mount(coco.component_subpath("parent"), _Parent)
+
+    app = coco.App(
+        coco.AppConfig(
+            name=f"test_delete_of_a_live_component_with_an_op_waiting_{op}",
+            environment=coco_env,
+            max_inflight_components=1,
+        ),
+        _main,
+    )
+    live_task = asyncio.create_task(app.update(live=True).result())
+    try:
+        await _wait_for_stored({"b": 1})
+        del _source_data["b"]
+        rerun.set()
+        for _ in range(2000):
+            if rerun_seconds:
+                break
+            await asyncio.sleep(0.01)
+        # The drain would otherwise wait out its 30 s timeout.
+        assert rerun_seconds and rerun_seconds[0] < 10
+        await asyncio.sleep(0.2)
+        assert _stored() == {}
+    finally:
+        await _stop_live_update(app, live_task)
 
 
 # ============================================================================

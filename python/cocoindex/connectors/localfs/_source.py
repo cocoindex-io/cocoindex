@@ -67,6 +67,9 @@ class File(_file.FileLike[pathlib.Path]):
 
 
 _DEFAULT_RESCAN_INTERVAL: datetime.timedelta = datetime.timedelta(hours=1)
+_DEFAULT_DEBOUNCE: datetime.timedelta = datetime.timedelta(milliseconds=100)
+# `debounce_max_wait`, when not given, is this many times `debounce`.
+_DEFAULT_MAX_WAIT_DEBOUNCES = 10
 
 
 class DirWalker:
@@ -86,6 +89,9 @@ class DirWalker:
     _path_matcher: FilePathMatcher
     _live: bool
     _rescan_interval: datetime.timedelta | None
+    # Zero when changes are not debounced.
+    _debounce: datetime.timedelta
+    _debounce_max_wait: datetime.timedelta
 
     def __init__(
         self,
@@ -95,12 +101,28 @@ class DirWalker:
         recursive: bool = False,
         path_matcher: FilePathMatcher | None = None,
         rescan_interval: datetime.timedelta | None = _DEFAULT_RESCAN_INTERVAL,
+        debounce: datetime.timedelta | None = _DEFAULT_DEBOUNCE,
+        debounce_max_wait: datetime.timedelta | None = None,
     ) -> None:
         self._root_path = to_file_path(path)
         self._live = live
         self._recursive = recursive
         self._path_matcher = path_matcher or MatchAllFilePathMatcher()
         self._rescan_interval = rescan_interval
+        if debounce is None:
+            debounce = datetime.timedelta(0)
+            debounce_max_wait = debounce
+        elif debounce < datetime.timedelta(0):
+            raise ValueError(f"debounce must not be negative, got {debounce}")
+        elif debounce_max_wait is None:
+            debounce_max_wait = debounce * _DEFAULT_MAX_WAIT_DEBOUNCES
+        elif debounce_max_wait < debounce:
+            raise ValueError(
+                f"debounce_max_wait ({debounce_max_wait}) must be at least "
+                f"debounce ({debounce})"
+            )
+        self._debounce = debounce
+        self._debounce_max_wait = debounce_max_wait
 
     def _walk_sync(self) -> Iterator[File]:
         """Synchronously walk the directory and yield File objects (internal helper)."""
@@ -169,13 +191,88 @@ class DirWalker:
         """
         if self._live:
             return _LiveDirItems(self)
-        return self._items_iter()
+        return _DirItems(self)
 
     async def _items_iter(self) -> AsyncIterator[tuple[str, File]]:
         """Async iterate over (key, file) pairs (catch-up path)."""
         root_path = self._root_path.path
         async for file in self:
             yield (file.file_path.path.relative_to(root_path).as_posix(), file)
+
+    def _read_keys_sync(self, keys: list[object]) -> list[tuple[str, File]]:
+        """The files the walk would yield under these keys, found without
+        walking: each key is a path relative to the root, as the walk writes
+        it. A key the walk would not yield is left out."""
+        root_resolved = self._root_path.resolve()
+        if not root_resolved.is_dir():
+            raise ValueError(f"Path is not a directory: {root_resolved}")
+        root_stat = root_resolved.stat()
+        # The entry names of each directory read so far: a part must name an
+        # entry exactly, as the walk would list it. A case-insensitive file
+        # system would otherwise find `a.md` under the key `A.md`.
+        names: dict[Path, set[str]] = {}
+        out: list[tuple[str, File]] = []
+        for key in keys:
+            if not isinstance(key, str):
+                continue
+            relative_path = pathlib.PurePosixPath(key)
+            parts = relative_path.parts
+            if (
+                not parts
+                or relative_path.is_absolute()
+                or relative_path.as_posix() != key
+                or ".." in parts
+                or (len(parts) > 1 and not self._recursive)
+            ):
+                continue
+            file = self._read_one_sync(root_resolved, root_stat, parts, names)
+            if file is not None:
+                out.append((key, file))
+        return out
+
+    def _read_one_sync(
+        self,
+        root_resolved: Path,
+        root_stat: os.stat_result,
+        parts: tuple[str, ...],
+        names: dict[Path, set[str]],
+    ) -> File | None:
+        # Paths are built as the walk builds them (`relative_to` the resolved
+        # root), so that a file's memo key is the walk's: a Path pickles its
+        # raw segments on Python 3.13+, and `Path("a", "b")` differs there
+        # from `Path("a/b")`.
+        relative_path = root_resolved.joinpath(*parts).relative_to(root_resolved)
+        # Each directory on the way must be one the walk enters: included, and
+        # not one of its own ancestors (a symlink cycle).
+        ancestor_ids = {(root_stat.st_dev, root_stat.st_ino)}
+        current = root_resolved
+        try:
+            for i, part in enumerate(parts):
+                if current not in names:
+                    names[current] = set(os.listdir(current))
+                if part not in names[current]:
+                    return None
+                if i == len(parts) - 1:
+                    break
+                current = current / part
+                if not current.is_dir() or not self._path_matcher.is_dir_included(
+                    current.relative_to(root_resolved)
+                ):
+                    return None
+                stat = current.stat()
+                entry_id = (stat.st_dev, stat.st_ino)
+                if entry_id in ancestor_ids:
+                    return None
+                ancestor_ids.add(entry_id)
+            entry = root_resolved / relative_path
+            if not entry.is_file() or not self._path_matcher.is_file_included(
+                relative_path
+            ):
+                return None
+            stat = entry.stat()
+        except OSError:
+            return None
+        return File(self._root_path / relative_path, _stat=stat)
 
     async def __aiter__(self) -> AsyncIterator[File]:
         """Asynchronously iterate over files, yielding File objects."""
@@ -185,24 +282,21 @@ class DirWalker:
             yield file
 
 
-def _stop_observer(observer: object, *, join_timeout: float = 5.0) -> None:
-    """Stop and join a watchdog observer.
+class _DirItems(_AsyncIterable[tuple[str, File]]):
+    """The ``(relative_path, File)`` pairs of a walk. An update that runs only
+    some components reads just their files instead of walking the tree."""
 
-    All blocking work lives here so callers can offload the entire
-    shutdown to a thread via ``asyncio.to_thread(_stop_observer, obs)``.
+    def __init__(self, walker: DirWalker) -> None:
+        self._walker = walker
 
-    TypeError is suppressed because during interpreter shutdown watchdog's
-    platform observer may already have its C-library globals torn down
-    (e.g. macOS FSEvents calling a function that's been GC'd to None).
-    """
-    try:
-        observer.stop()  # type: ignore[attr-defined]
-    except TypeError:
-        pass
-    try:
-        observer.join(timeout=join_timeout)  # type: ignore[attr-defined]
-    except TypeError:
-        pass
+    def __aiter__(self) -> AsyncIterator[tuple[str, File]]:
+        return self._walker._items_iter()
+
+    async def __coco_items_for_keys__(
+        self, keys: list[object]
+    ) -> AsyncIterator[tuple[str, File]]:
+        for item in await asyncio.to_thread(self._walker._read_keys_sync, keys):
+            yield item
 
 
 class _LiveDirItems:
@@ -220,143 +314,31 @@ class _LiveDirItems:
         async for pair in self._walker._items_iter():
             yield pair
 
+    def _is_file_included(self, relative: Path) -> bool:
+        matcher = self._walker._path_matcher
+        return matcher.is_file_included(relative) and all(
+            matcher.is_dir_included(parent)
+            for parent in relative.parents
+            if parent != Path(".")
+        )
+
     async def watch(self, subscriber: LiveMapSubscriber[str, File]) -> None:
         """Deliver an initial scan then live filesystem changes to the subscriber."""
+        # Deferred: it imports `watchdog`, which only a live walk needs.
+        from ._live_watch import DirWatch
+
+        walker = self._walker
         with self._watch_guard:
-            await self._watch(subscriber)
-
-    async def _watch(self, subscriber: LiveMapSubscriber[str, File]) -> None:
-        from watchdog.events import (
-            EVENT_TYPE_CREATED,
-            EVENT_TYPE_DELETED,
-            EVENT_TYPE_MODIFIED,
-            EVENT_TYPE_MOVED,
-            FileSystemEvent,
-            FileSystemEventHandler,
-        )
-        from watchdog.observers import Observer
-        from watchdog.observers.api import BaseObserver
-
-        root_resolved = self._resolved_root
-        loop = asyncio.get_running_loop()
-        td = self._walker._rescan_interval
-        rescan_seconds: float | None = td.total_seconds() if td is not None else None
-        # Watchdog dispatches events from a background thread; we forward
-        # them into this asyncio.Queue via call_soon_threadsafe.
-        events_queue: asyncio.Queue[FileSystemEvent] = asyncio.Queue()
-
-        class _Handler(FileSystemEventHandler):
-            def on_any_event(self, event: FileSystemEvent) -> None:
-                loop.call_soon_threadsafe(events_queue.put_nowait, event)
-
-        handler = _Handler()
-
-        def _start_observer() -> BaseObserver:
-            obs = Observer()
-            obs.schedule(handler, str(root_resolved), recursive=self._walker._recursive)
-            # Observer.start() is synchronous and arms the OS-level watch
-            # (e.g. inotify / FSEvents) before returning, so a scan that
-            # follows cannot miss events that occur after this point.
-            obs.start()
-            return obs
-
-        observer = _start_observer()
-        try:
-            await subscriber.update_all()
-            await subscriber.mark_ready()
-
-            last_rescan = loop.time()
-
-            while True:
-                # Compute timeout until next periodic rescan.
-                if rescan_seconds is not None:
-                    remaining = rescan_seconds - (loop.time() - last_rescan)
-                    if remaining <= 0:
-                        # Periodic rescan cycle: tear down the old
-                        # OS-level watcher, drain stale events, create a
-                        # fresh watcher (new FSEvents/inotify stream),
-                        # then do a full rescan to catch anything the old
-                        # watcher may have silently dropped.
-                        await asyncio.to_thread(_stop_observer, observer)
-
-                        while not events_queue.empty():
-                            try:
-                                events_queue.get_nowait()
-                            except asyncio.QueueEmpty:
-                                break
-
-                        observer = _start_observer()
-                        await subscriber.update_all()
-                        last_rescan = loop.time()
-                        continue
-                    timeout: float | None = remaining
-                else:
-                    timeout = None
-
-                try:
-                    event = await asyncio.wait_for(events_queue.get(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    # Rescan interval elapsed; loop back to trigger rescan.
-                    continue
-
-                # On a move event with a dest_path, treat as
-                # delete(src) + create(dest). All other events carry the
-                # affected path in src_path. src_path/dest_path are typed
-                # as bytes | str — normalize via fsdecode.
-                src_path = os.fsdecode(event.src_path)
-                if event.event_type == EVENT_TYPE_MOVED and event.dest_path:
-                    paths: list[tuple[str, str]] = [
-                        (EVENT_TYPE_DELETED, src_path),
-                        (EVENT_TYPE_CREATED, os.fsdecode(event.dest_path)),
-                    ]
-                else:
-                    paths = [(event.event_type, src_path)]
-
-                for kind, raw_path in paths:
-                    changed_path = Path(raw_path)
-                    try:
-                        relative = changed_path.relative_to(root_resolved)
-                    except ValueError:
-                        continue
-
-                    key = relative.as_posix()
-
-                    if kind == EVENT_TYPE_DELETED:
-                        if event.is_directory:
-                            # Directory deletes/moves: individual file
-                            # events are emitted on most platforms, but
-                            # not all. Trigger a rescan as a safety net.
-                            await subscriber.update_all()
-                            continue
-                        if self._walker._path_matcher.is_file_included(relative):
-                            handle = await subscriber.delete(key)
-                            await handle.ready()
-                        continue
-
-                    if kind not in (EVENT_TYPE_CREATED, EVENT_TYPE_MODIFIED):
-                        continue
-                    if event.is_directory:
-                        continue
-                    if not self._walker._path_matcher.is_file_included(relative):
-                        continue
-
-                    file_path = self._walker._root_path / relative
-                    try:
-                        stat = changed_path.stat()
-                    except OSError:
-                        continue
-                    file = File(file_path, _stat=stat)
-                    handle = await subscriber.update(key, file)
-                    await handle.ready()
-        finally:
-            # Offload the blocking stop+join to a thread. During
-            # interpreter shutdown the default executor may already be
-            # closed, so fall back to a synchronous call (TypeError /
-            # RuntimeError are suppressed inside _stop_observer).
-            try:
-                await asyncio.to_thread(_stop_observer, observer)
-            except RuntimeError:
-                _stop_observer(observer)
+            await DirWatch(
+                subscriber,
+                root=walker._root_path,
+                root_resolved=self._resolved_root,
+                recursive=walker._recursive,
+                is_file_included=self._is_file_included,
+                rescan_interval=walker._rescan_interval,
+                debounce=walker._debounce,
+                debounce_max_wait=walker._debounce_max_wait,
+            ).run()
 
 
 def walk_dir(
@@ -366,6 +348,8 @@ def walk_dir(
     recursive: bool = False,
     path_matcher: FilePathMatcher | None = None,
     rescan_interval: datetime.timedelta | None = _DEFAULT_RESCAN_INTERVAL,
+    debounce: datetime.timedelta | None = _DEFAULT_DEBOUNCE,
+    debounce_max_wait: datetime.timedelta | None = None,
 ) -> DirWalker:
     """
     Walk through a directory and yield file entries.
@@ -387,6 +371,15 @@ def walk_dir(
             platform-specific watcher failures (e.g. macOS FSEvents silently
             stopping). Defaults to 1 hour. Set to ``None`` to disable.
             Ignored when ``live=False``.
+        debounce: When ``live=True``, how long a file must go without a change
+            before it is processed, so that a burst of writes to one file is
+            processed once. Each file is timed on its own. Defaults to 100
+            milliseconds. With ``None``, a change is processed as soon as it
+            is seen. Ignored when ``live=False``.
+        debounce_max_wait: The longest a change waits for its file to go
+            quiet: a file that keeps changing is processed at this interval.
+            Must be at least ``debounce``. Defaults to ten times ``debounce``.
+            Ignored when ``debounce`` is ``None`` or ``live=False``.
 
     Returns:
         A DirWalker that can be used with ``async for`` loops.
@@ -397,6 +390,8 @@ def walk_dir(
         recursive=recursive,
         path_matcher=path_matcher,
         rescan_interval=rescan_interval,
+        debounce=debounce,
+        debounce_max_wait=debounce_max_wait,
     )
 
 

@@ -22,7 +22,7 @@ import reprlib
 from typing import Any
 
 from . import core
-from .component_ctx import _context_var, get_context_from_ctx
+from .component_ctx import _context_var, get_tracking_context_from_ctx
 from .memo_fingerprint import memo_fingerprint
 
 
@@ -135,4 +135,4 @@ def use_logic_dep(dep: LogicDep, /) -> None:
             f"coco.use_logic_dep() takes a coco.LogicDep constructed at module "
             f"import, got {dep!r}"
         )
-    get_context_from_ctx()._core_fn_call_ctx.add_fn_logic_dep(dep._logic_fp)
+    get_tracking_context_from_ctx()._core_fn_call_ctx.add_fn_logic_dep(dep._logic_fp)

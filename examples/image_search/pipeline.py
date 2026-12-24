@@ -34,6 +34,8 @@ from cocoindex.resources.schema import VectorSchema
 
 QDRANT_COLLECTION = "ImageSearch"
 CLIP_MODEL_NAME = "openai/clip-vit-large-patch14"
+# The model repo's commit: a download gets exactly these weights, never a later push.
+CLIP_MODEL_REVISION = "32bd64288804d66eefd0ccbe215aa642df71cc41"
 TOP_K = 5
 
 
@@ -47,8 +49,10 @@ QDRANT_CLIENT = coco.ContextKey[QdrantClient]("qdrant_client")
 
 @functools.cache
 def get_clip_model() -> tuple[CLIPModel, CLIPProcessor]:
-    model = CLIPModel.from_pretrained(CLIP_MODEL_NAME)
-    processor = CLIPProcessor.from_pretrained(CLIP_MODEL_NAME)
+    model = CLIPModel.from_pretrained(CLIP_MODEL_NAME, revision=CLIP_MODEL_REVISION)
+    processor = CLIPProcessor.from_pretrained(
+        CLIP_MODEL_NAME, revision=CLIP_MODEL_REVISION
+    )
     return model, processor
 
 

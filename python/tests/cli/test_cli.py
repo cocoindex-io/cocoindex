@@ -149,7 +149,7 @@ class TestSingleApp:
         run_cli("update", "./single_app.py")
 
         result = run_cli("drop", "./single_app.py", "-f")
-        assert "Dropped app" in result.stdout
+        assert "✓ Dropped SingleApp (target states reverted" in result.stdout
 
         # After drop, ls should show [+] again
         result = run_cli("ls", "./single_app.py")
@@ -427,7 +427,7 @@ class TestDropNoPersisted:
     def test_drop_app_not_run(self) -> None:
         """Drop on app that was never run should indicate nothing to drop."""
         result = run_cli("drop", "./single_app.py", "-f")
-        assert "no persisted state" in result.stdout.lower()
+        assert "Nothing to drop (SingleApp has no stored state)" in result.stdout
 
 
 # =============================================================================
@@ -638,6 +638,101 @@ class TestUpdateFlags:
         )
 
 
+class TestSelect:
+    """Tests for `cocoindex update --select`."""
+
+    def _setup(self, tmp_path: Path) -> tuple[Path, Path]:
+        (tmp_path / "select_app.py").write_text(
+            (TEST_DIR / "select_app.py").read_text()
+        )
+        src, out = tmp_path / "in_select", tmp_path / "out_select"
+        src.mkdir()
+        (src / "a.txt").write_text("a1")
+        (src / "b.txt").write_text("b1")
+        run_cli("update", "./select_app.py", cwd=tmp_path)
+        assert (out / "a.txt").read_text() == "A1"
+        (src / "a.txt").write_text("a2")
+        (src / "b.txt").write_text("b2")
+        return src, out
+
+    def test_select_runs_only_the_selected_component(self, tmp_path: Path) -> None:
+        src, out = self._setup(tmp_path)
+        # The path as `cocoindex show` prints it.
+        shown = run_cli("show", "./select_app.py", cwd=tmp_path).stdout
+        assert '/@process/"a.txt"' in shown
+        # `show PATH` reads the same form; the older unquoted form still works.
+        detail = run_cli(
+            "show", "./select_app.py", '/@process/"a.txt"', cwd=tmp_path
+        ).stdout
+        assert "processor:process" in detail
+        legacy = run_cli("show", "./select_app.py", "/setup", cwd=tmp_path).stdout
+        assert "processor:declare_dir_target" in legacy
+
+        run_cli(
+            "update", "./select_app.py", "--select", '/@process/"a.txt"', cwd=tmp_path
+        )
+        assert (out / "a.txt").read_text() == "A2"
+        assert (out / "b.txt").read_text() == "B1"
+
+        (src / "a.txt").unlink()
+        run_cli(
+            "update",
+            "./select_app.py",
+            "--select",
+            '/@process/"a.txt"',
+            "--select",
+            '/@process/"b.txt"',
+            cwd=tmp_path,
+        )
+        assert not (out / "a.txt").exists()
+        assert (out / "b.txt").read_text() == "B2"
+
+    def test_select_with_preview_plans_only_the_selected_component(
+        self, tmp_path: Path
+    ) -> None:
+        _, out = self._setup(tmp_path)
+        result = run_cli(
+            "update",
+            "./select_app.py",
+            "--preview",
+            "--select",
+            '/@process/"b.txt"',
+            cwd=tmp_path,
+        )
+        assert "b.txt" in result.stdout
+        assert "a.txt" not in result.stdout
+        assert (out / "b.txt").read_text() == "B1"
+
+    def test_select_rejects_a_path_it_cannot_parse(self, tmp_path: Path) -> None:
+        self._setup(tmp_path)
+        result = run_cli(
+            "update",
+            "./select_app.py",
+            "--select",
+            "/process/a.txt",
+            cwd=tmp_path,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "--select" in result.stderr
+        assert "`@process`" in result.stderr
+
+    def test_select_and_reset_cannot_be_combined(self, tmp_path: Path) -> None:
+        self._setup(tmp_path)
+        result = run_cli(
+            "update",
+            "./select_app.py",
+            "--reset",
+            "-f",
+            "--select",
+            "/",
+            cwd=tmp_path,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "--select and --reset cannot be used together" in result.stderr
+
+
 class TestFullReprocess:
     """Tests for --full-reprocess flag behavior."""
 
@@ -698,8 +793,8 @@ class TestDropQuiet:
         """drop --quiet should not print informational messages (only errors/prompts)."""
         run_cli("update", "./single_app.py")
         result = run_cli("drop", "./single_app.py", "-f", "--quiet")
-        assert "Preparing to drop" not in result.stdout
-        assert "Dropped app" not in result.stdout
+        assert "Dropping" not in result.stdout
+        assert "Dropped" not in result.stdout
 
 
 # =============================================================================
@@ -713,7 +808,8 @@ class TestPreview:
     def test_preview_prints_actions(self) -> None:
         """update --preview should print planned actions without writing."""
         result = run_cli("update", "./flat_target_app.py", "--preview")
-        assert "Preview: planned target actions" in result.stdout
+        assert "● 1 planned change (preview · " in result.stdout
+        assert "Previewing" in result.stdout
         assert "('x', 42)" in result.stdout
 
     def test_preview_reset_rejected(self) -> None:
@@ -731,6 +827,57 @@ class TestPreview:
         )
         assert result.returncode != 0
         assert "cannot be used together" in result.stderr.lower()
+
+
+class TestShowStablePath:
+    """Tests for the `STABLE_PATH` argument of the show command."""
+
+    def test_show_accepts_its_own_output(self) -> None:
+        """Every path `show` prints must parse when passed back as an argument."""
+        run_cli("update", "./symbol_path_app.py")
+        listed = run_cli("show", "./symbol_path_app.py")
+
+        paths = [
+            line.strip()
+            for line in listed.stdout.splitlines()
+            if line.startswith("  /")
+        ]
+        # Symbol parts (from mount_each) and a string part holding a "/".
+        assert '/@process_files/"rfc8259.md"' in paths
+        assert '/@process_files/"with/slash.md"' in paths
+
+        for path in paths:
+            result = run_cli("show", "./symbol_path_app.py", path)
+            assert path in result.stdout, f"{path} not echoed back"
+
+    def test_show_distinguishes_symbols_from_strings(self) -> None:
+        """`@name` is a symbol; `"@name"` is a string that doesn't exist."""
+        run_cli("update", "./symbol_path_app.py")
+
+        found = run_cli("show", "./symbol_path_app.py", '/@process_files/"rfc8259.md"')
+        assert "processor:process_files" in found.stdout
+
+        missing = run_cli(
+            "show",
+            "./symbol_path_app.py",
+            '/"@process_files"/"rfc8259.md"',
+            check=False,
+        )
+        assert missing.returncode != 0
+        assert "not found" in missing.stderr.lower()
+
+    def test_show_reports_missing_path(self) -> None:
+        """An untracked path is an error, not an empty synthesized entry."""
+        run_cli("update", "./symbol_path_app.py")
+
+        for args in (
+            ['/@process_files/"nope.md"'],
+            ["-r", "-p", "/@nope"],
+        ):
+            result = run_cli("show", "./symbol_path_app.py", *args, check=False)
+            assert result.returncode != 0
+            assert "not found" in result.stderr.lower()
+            assert "type:directory" not in result.stdout
 
 
 class TestShowTree:
@@ -893,6 +1040,24 @@ class TestShowFromDatabase:
         # persisted at update time.
         assert '@test_cli/flat_preview/"x"' in result.stdout
         assert "states:1:Existing" in result.stdout
+
+    def test_show_db_reports_unknown_app_name(self) -> None:
+        """A typo'd app name is named as such, not reported as a missing path."""
+        run_cli("update", "./flat_target_app.py")
+
+        for extra in ([], ["--target-states"], ["", '/"x"']):
+            result = run_cli(
+                "show",
+                "--db",
+                "./cocoindex.db",
+                "--app-name",
+                "NoSuchApp",
+                *extra,
+                check=False,
+            )
+            assert result.returncode != 0
+            assert "No app named 'NoSuchApp'" in result.stderr
+            assert "FlatPreviewApp" in result.stderr
 
     def test_show_db_tree_displays_components(self) -> None:
         """show --db/--app-name --tree should render the tree without the module."""
@@ -1062,3 +1227,62 @@ class TestShowTargetStatesTypedKeys:
         )
 
         self._assert_typed_keys_rendered(result.stdout)
+
+
+# =============================================================================
+# Update exit status: failures nobody handled
+# =============================================================================
+
+
+class TestUpdateExitStatus:
+    """The exit status of `update` counts only unhandled component failures:
+    no exception handler was registered, or every handler re-raised."""
+
+    def test_unhandled_failures_exit_1(self) -> None:
+        """Background components failing with no handler exit 1."""
+        result = run_cli("update", "./failing_app.py", check=False)
+
+        assert result.returncode == 1
+        assert "unhandled component failure(s)" in result.stderr
+
+    def test_failures_inside_stats_group_exit_1(self) -> None:
+        """A failure inside a stats group lands on the run's count too."""
+        result = run_cli("update", "./failing_group_app.py", check=False)
+
+        assert result.returncode == 1
+        assert "unhandled component failure(s)" in result.stderr
+
+    def test_swallowing_handler_exits_0(self) -> None:
+        """A handler that returns normally has taken ownership: exit 0."""
+        run_cli("update", "./handler_app.py:SwallowingHandlerApp")
+
+    def test_reraising_handler_exits_1(self) -> None:
+        """A handler that re-raises leaves the failure unhandled: exit 1."""
+        result = run_cli("update", "./handler_app.py:ReraisingHandlerApp", check=False)
+
+        assert result.returncode == 1
+        assert "unhandled component failure(s)" in result.stderr
+
+    def test_reraising_handler_quiet_stderr_line_only(self) -> None:
+        """#2429: with -q, the stderr line is the only output."""
+        result = run_cli(
+            "update", "-q", "./handler_app.py:ReraisingHandlerApp", check=False
+        )
+
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert "Update finished with 3 unhandled component failure(s)." in result.stderr
+
+    def test_catching_parent_exits_0(self) -> None:
+        """A parent that catches a use_mount failure owns it: exit 0."""
+        run_cli("update", "./catching_parent_app.py")
+
+    def test_preview_with_failures_exit_1(self) -> None:
+        """A preview with failed components is missing their changes: exit 1,
+        and "Nothing to change" doesn't get the green mark."""
+        result = run_cli("update", "--preview", "./failing_app.py", check=False)
+
+        assert result.returncode == 1
+        assert "Nothing to change" in result.stdout
+        assert "✓ Nothing to change" not in result.stdout
+        assert "unhandled component failure(s)" in result.stderr

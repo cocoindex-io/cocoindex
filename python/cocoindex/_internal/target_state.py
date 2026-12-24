@@ -441,11 +441,13 @@ class _ObjectDeduper:
     `rust/py/src/target_state.rs`) — together giving sinks value-based
     identity.
 
-    Entries reference the canonical only weakly; the sink keeper holds its
-    callback strongly, so a canonical stays pinned exactly while some sink
-    still uses it. Once nothing does, the entry expires — a later equal object
-    becomes the new canonical — and expired entries are swept once the map
-    grows past a doubling threshold.
+    Entries reference the canonical only weakly. A sink holds its callback
+    strongly, as a reference the cycle collector sees (so a handler that stores
+    a sink built from its own bound method is collectable), and the engine
+    holds it while actions are pending for the sink. A canonical thus stays
+    alive exactly while a sink or a pending action still uses it. Once nothing
+    does, the entry expires — a later equal object becomes the new canonical —
+    and expired entries are swept once the map grows past a doubling threshold.
     """
 
     _MIN_PRUNE_AT = 64

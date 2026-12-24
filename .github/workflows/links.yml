@@ -2,7 +2,7 @@ name: Link Check
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
     types: [opened, synchronize, reopened, ready_for_review, stacked]
     paths:
       - "docs/**/*.md"
@@ -10,7 +10,7 @@ on:
       - ".lycheeignore"
       - ".github/workflows/links.yml"
   push:
-    branches: [main]
+    branches: [main, 'release/**']
     paths:
       - "docs/**/*.md"
       - "docs/**/*.mdx"
@@ -50,7 +50,7 @@ jobs:
 
       - name: Run link checker
         id: lychee
-        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
           args: --accept 200,203,301..=304,403,429 --cache --max-cache-age 1d --verbose --no-progress --root-dir './docs' 'docs/**/*.md' 'docs/**/*.mdx'
           fail: false
