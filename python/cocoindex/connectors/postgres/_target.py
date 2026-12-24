@@ -676,7 +676,11 @@ class _VectorIndexHandler:
                 tracking_record=coco.NON_EXISTENCE,
             )
 
-        target_fp = fingerprint_object(desired_state)
+        # Fingerprint the plain tuple, not the NamedTuple: this value is the
+        # stored tracking record, and records written before NamedTuples got
+        # their own memo fingerprint hold the plain-tuple form. Keeping that
+        # form means upgrading does not drop and rebuild the index.
+        target_fp = fingerprint_object(tuple(desired_state))
         if not prev_may_be_missing and all(
             prev == target_fp for prev in prev_possible_records
         ):

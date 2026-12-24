@@ -984,7 +984,15 @@ class _RecordHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
                 tracking_record=coco.NON_EXISTENCE,
             )
 
-        target_fp = fingerprint_object(desired_state)
+        # A relationship value is a NamedTuple; fingerprint its plain-tuple
+        # form so the stored tracking record keeps the value written before
+        # NamedTuples got their own memo fingerprint, instead of replacing
+        # every relationship on upgrade. A plain row dict is unchanged.
+        target_fp = fingerprint_object(
+            tuple(desired_state)
+            if isinstance(desired_state, _RelationRowValue)
+            else desired_state
+        )
         if not prev_may_be_missing and all(
             prev == target_fp for prev in prev_possible_records
         ):

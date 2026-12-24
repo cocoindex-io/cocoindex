@@ -64,6 +64,7 @@ The following types are handled automatically (no custom key needed):
 
 - **Primitives**: `None`, `bool`, `int`, `float`, `str`, `bytes`, `bytearray`, `memoryview`
 - **Containers**: `list`, `tuple`, `dict`, `set`, `frozenset` (recursively canonicalized)
+- **NamedTuple instances**: type identity plus fields in definition order, so a NamedTuple never shares a fingerprint with a plain tuple (or another NamedTuple type) holding the same values. Moving or renaming the type, or renaming a field, is a one-time cache miss. `__coco_memo_type_id__` applies as for other types; inside a `typing.NamedTuple` class body, write it as a plain assignment (`__coco_memo_type_id__ = "..."`), since the annotated `ClassVar` spelling raises `TypeError` there
 - **Dataclass instances**: all fields included in definition order
 - **Pydantic v2 models**: all fields included
 - **Class objects** (`type`): identified by a stable type ID when configured, otherwise by module and qualified name

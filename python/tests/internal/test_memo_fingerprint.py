@@ -5,7 +5,7 @@ import enum
 import math
 import pickle
 import sys
-from typing import Any, Callable, ClassVar, cast
+from typing import Any, Callable, ClassVar, NamedTuple, cast
 
 import pytest
 
@@ -57,6 +57,28 @@ def test_different_types_do_not_collide() -> None:
     assert f_str != f_bytes
     # Fingerprint is a stable 16-byte digest.
     assert len(bytes(f_int)) == 16
+
+
+def test_namedtuple_does_not_collide_with_plain_tuple_or_other_namedtuples() -> None:
+    # A NamedTuple carries a type identity and field names: the same values as
+    # a plain tuple, or as a different NamedTuple type, must not share a memo
+    # fingerprint (previously all three canonicalized to ("seq", (1, 2))).
+    assert memo_fingerprint(_Point(1, 2)) != memo_fingerprint((1, 2))
+    assert memo_fingerprint(_Point(1, 2)) != memo_fingerprint(_Coord(1, 2))
+    assert memo_fingerprint(_Point(1, 2)) == memo_fingerprint(_Point(1, 2))
+    # The same holds nested inside a plain container, and at the memoized-call
+    # level, where the collision would wrongly reuse a cached result.
+    assert memo_fingerprint({"p": _Point(1, 2)}) != memo_fingerprint({"p": (1, 2)})
+    assert fingerprint_call(_dummy_fn, (_Point(1, 2),), {}, []) != fingerprint_call(
+        _dummy_fn, ((1, 2),), {}, []
+    )
+    assert fingerprint_call(_dummy_fn, (_Point(1, 2),), {}, []) != fingerprint_call(
+        _dummy_fn, (_Coord(1, 2),), {}, []
+    )
+    # The typing.NamedTuple spelling most users write behaves the same.
+    assert memo_fingerprint(_TypedPoint(1, 2)) != memo_fingerprint((1, 2))
+    assert memo_fingerprint(_TypedPoint(1, 2)) != memo_fingerprint(_Point(1, 2))
+    assert memo_fingerprint(_TypedPoint(1, 2)) == memo_fingerprint(_TypedPoint(1, 2))
 
 
 def test_nan_is_deterministic() -> None:
@@ -1489,6 +1511,15 @@ class _IntEnum(enum.IntEnum):
 
 
 _NamedTuple = collections.namedtuple("_NamedTuple", ["a"])
+_Point = collections.namedtuple("_Point", ["x", "y"])
+
+
+class _TypedPoint(NamedTuple):
+    x: int
+    y: int
+
+
+_Coord = collections.namedtuple("_Coord", ["lat", "lon"])
 
 _SHARED_LIST = [1, 2]
 _CYCLIC_LIST: list[Any] = []
@@ -1583,6 +1614,15 @@ def test_memo_fingerprint_of_class_objects_is_stable() -> None:
     )
     assert memo_fingerprint([schema, cycle]).as_bytes().hex() == (
         "a6716187b9dbbbcdb9a9db2a1b988de5"
+    )
+
+
+def test_memo_fingerprint_of_namedtuple_is_stable() -> None:
+    # The NamedTuple form is persisted from now on (memo entries, generated
+    # IDs), so pin one value: changing it would invalidate stored state.
+    Point = collections.namedtuple("Point", ["x", "y"], module="app.models")
+    assert memo_fingerprint(Point(1, 2)).as_bytes().hex() == (
+        "44c246c9925f27117d565dfbf633f2f7"
     )
 
 
