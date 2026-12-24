@@ -15,7 +15,7 @@ import ipaddress
 import uuid
 import warnings
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 if TYPE_CHECKING:
@@ -85,6 +85,19 @@ async def _index_info(pool: "asyncpg.Pool", index_name: str) -> dict[str, Any] |
             index_name,
         )
         return dict(row) if row else None
+
+
+async def _table_indexes(pool: "asyncpg.Pool", table_name: str) -> dict[str, str]:
+    """Return the access method of each index on a table, by index name."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT c.relname, am.amname FROM pg_index i "
+            "JOIN pg_class c ON i.indexrelid = c.oid "
+            "JOIN pg_am am ON c.relam = am.oid "
+            "WHERE i.indrelid = $1::regclass",
+            f'"{table_name}"',
+        )
+        return {str(row["relname"]): str(row["amname"]) for row in rows}
 
 
 async def _index_opclass_names(pool: "asyncpg.Pool", index_name: str) -> list[str]:
@@ -317,52 +330,120 @@ async def test_postgres_declare_vector_index(pg_env: _PgEnv) -> None:
 
 
 @pytest.mark.asyncio
-async def test_vector_index_failed_replacement_preserves_existing_indexes(
+async def test_postgres_failed_vector_index_build_keeps_existing_indexes(
     pg_env: _PgEnv,
 ) -> None:
-    """A failed CREATE must roll back its preceding DROP and earlier deletions."""
+    """A build that fails leaves every index of the batch as it was."""
     import asyncpg
 
-    from cocoindex.connectors.postgres import _target as pg_target
-
     pool = pg_env.pool
-    table_name = _unique_name("test_vec_rollback")
-    old_index = f"{table_name}__vector__old"
-    replacement_index = f"{table_name}__vector__replacement"
-    try:
-        async with pool.acquire() as conn:
-            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            await conn.execute(f'CREATE TABLE "{table_name}" (embedding vector(4))')
-            for index in (old_index, replacement_index):
-                await conn.execute(
-                    f'CREATE INDEX "{index}" ON "{table_name}" '
-                    "USING ivfflat (embedding vector_cosine_ops)"
-                )
-        handler = pg_target._VectorIndexHandler(pool, table_name, None)
-        spec = pg_target._VectorIndexSpec(
-            column="embedding",
-            metric="cosine",
-            op_class="vector_cosine_ops",
-            method="hnsw",
-            lists=None,
-            m=-1,  # pgvector rejects this after the old indexes were dropped.
-            ef_construction=None,
-        )
-        actions = [
-            pg_target._VectorIndexAction("old", None),
-            pg_target._VectorIndexAction("replacement", spec),
-        ]
-        with pytest.raises(asyncpg.PostgresError):
-            await handler._apply_actions(pg_env.coco_env.context_provider, actions)
-        assert await _index_info(pool, old_index) == {"amname": "ivfflat"}
-        assert await _index_info(pool, replacement_index) == {"amname": "ivfflat"}
+    table_name = _unique_name("test_vec_fail")
+    dropped_index = f"{table_name}__vector__dropped"
+    changed_index = f"{table_name}__vector__changed"
+    primary_key = f"{table_name}_pkey"
 
-        # The pooled connection remains usable, and a corrected retry applies
-        # both actions together instead of leaving partial index state.
-        actions[1] = pg_target._VectorIndexAction("replacement", spec._replace(m=16))
-        await handler._apply_actions(pg_env.coco_env.context_provider, actions)
-        assert await _index_info(pool, old_index) is None
-        assert await _index_info(pool, replacement_index) == {"amname": "hnsw"}
+    declare_dropped = True
+    changed_method: Literal["ivfflat", "hnsw"] = "ivfflat"
+    changed_m: int | None = None
+
+    async def declare_fn() -> None:
+        table = await coco.use_mount(
+            coco.component_subpath("setup", "table"),
+            postgres.declare_table_target,
+            _PG_DB_KEY,
+            table_name,
+            await postgres.TableSchema.from_class(TwoVectorRow, primary_key=["id"]),
+        )
+        # Its new index builds; the one of "changed" is what fails.
+        table.declare_vector_index(
+            name="other", column="body_embedding", method=changed_method
+        )
+        if declare_dropped:
+            table.declare_vector_index(name="dropped", column="title_embedding")
+        table.declare_vector_index(
+            name="changed",
+            column="title_embedding",
+            method=changed_method,
+            m=changed_m,
+        )
+
+    app = coco.App(
+        coco.AppConfig(name=f"test_vec_fail_{table_name}", environment=pg_env.coco_env),
+        declare_fn,
+    )
+    other_index = f"{table_name}__vector__other"
+    try:
+        await app.update()
+        before = {
+            primary_key: "btree",
+            other_index: "ivfflat",
+            dropped_index: "ivfflat",
+            changed_index: "ivfflat",
+        }
+        assert await _table_indexes(pool, table_name) == before
+
+        # pgvector rejects m = -1. The second run starts from what the first left.
+        declare_dropped = False
+        changed_method = "hnsw"
+        changed_m = -1
+        for _ in range(2):
+            with pytest.raises(asyncpg.InvalidParameterValueError):
+                await app.update()
+            assert await _table_indexes(pool, table_name) == before
+
+        changed_m = 16
+        await app.update()
+        assert await _table_indexes(pool, table_name) == {
+            primary_key: "btree",
+            other_index: "hnsw",
+            changed_index: "hnsw",
+        }
+    finally:
+        await _drop_table(pool, table_name)
+
+
+@pytest.mark.asyncio
+async def test_postgres_vector_index_replaces_leftover_temporary_index(
+    pg_env: _PgEnv,
+) -> None:
+    """A temporary index left by an interrupted run does not block the next one."""
+    pool = pg_env.pool
+    # Long enough for PostgreSQL to truncate the index name.
+    table_name = _long_table_name(48)
+    pg_index_name = _truncated(f"{table_name}__vector__embedding")
+    method: Literal["ivfflat", "hnsw"] = "ivfflat"
+
+    async def declare_fn() -> None:
+        table = await coco.use_mount(
+            coco.component_subpath("setup", "table"),
+            postgres.declare_table_target,
+            _PG_DB_KEY,
+            table_name,
+            await postgres.TableSchema.from_class(VectorRow, primary_key=["id"]),
+        )
+        table.declare_vector_index(column="embedding", method=method)
+
+    app = coco.App(
+        coco.AppConfig(
+            name=f"test_vec_leftover_{table_name}", environment=pg_env.coco_env
+        ),
+        declare_fn,
+    )
+    try:
+        await app.update()
+        leftover = postgres._target._temporary_index_name(
+            f"{table_name}__vector__embedding"
+        )
+        async with pool.acquire() as conn:
+            await conn.execute(f'CREATE INDEX "{leftover}" ON "{table_name}" (id)')
+
+        method = "hnsw"
+        await app.update()
+        indexes = await _table_indexes(pool, table_name)
+        assert indexes.pop(pg_index_name) == "hnsw"
+        assert leftover not in indexes
+        # Only the primary key is left.
+        assert list(indexes.values()) == ["btree"]
     finally:
         await _drop_table(pool, table_name)
 

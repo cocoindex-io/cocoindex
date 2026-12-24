@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import decimal
+import hashlib
 import ipaddress
 import json
 import logging
@@ -116,6 +117,17 @@ def _truncated_identifier(name: str) -> str:
 def _vector_index_name(table_name: str, index_name: str) -> str:
     """The name of the PostgreSQL index for a declared vector index, untruncated."""
     return f"{table_name}__vector__{index_name}"
+
+
+def _temporary_index_name(index_name: str) -> str:
+    """The name to build an index under before it takes the name ``index_name``.
+
+    It is the same in every run, so a run can drop what an interrupted one left
+    behind. The digest keeps it under PostgreSQL's length limit, and distinct for
+    names that are still distinct after truncation.
+    """
+    digest = hashlib.sha256(_truncated_identifier(index_name).encode()).hexdigest()
+    return f"__cocoindex_tmp__{digest[:32]}"
 
 
 class PgType(NamedTuple):
@@ -541,51 +553,107 @@ class _VectorIndexHandler:
     async def _apply_actions(
         self, context_provider: ContextProvider, actions: Sequence[_VectorIndexAction]
     ) -> None:
-        # A failed replacement must restore the old index, including any
-        # earlier deletions in this batch, before returning the connection.
-        async with self._pool.acquire() as conn, conn.transaction():
-            # Drop deleted indexes first: a deleted index and a created one can
-            # share a PostgreSQL name after truncation, and the later drop would
-            # remove the new index.
-            for action in sorted(actions, key=lambda a: a.spec is not None):
-                index_base_name = _vector_index_name(self._table_name, action.name)
-                # `CREATE INDEX` takes an *unqualified* index name (it is created in
-                # the table's schema); `DROP INDEX` must be *schema-qualified* to
-                # find that index — an unqualified name resolves via `search_path`,
-                # which need not include the table's schema, so the drop would
-                # silently no-op and a later create would collide.
-                create_index_name = f'"{index_base_name}"'
-                drop_index_name = _qualified_table_name(
-                    index_base_name, self._schema_name
-                )
-                if action.spec is None:
-                    await conn.execute(f"DROP INDEX IF EXISTS {drop_index_name}")
-                else:
-                    # Drop + recreate
-                    await conn.execute(f"DROP INDEX IF EXISTS {drop_index_name}")
-                    table_name = _qualified_table_name(
-                        self._table_name, self._schema_name
-                    )
-                    with_params: list[str] = []
-                    if action.spec.method == "ivfflat":
-                        if action.spec.lists is not None:
-                            with_params.append(f"lists = {action.spec.lists}")
-                    elif action.spec.method == "hnsw":
-                        if action.spec.m is not None:
-                            with_params.append(f"m = {action.spec.m}")
-                        if action.spec.ef_construction is not None:
-                            with_params.append(
-                                f"ef_construction = {action.spec.ef_construction}"
+        # Build every new index under a temporary name, then drop the old indexes
+        # and rename the new ones in one short transaction. `DROP INDEX` locks out
+        # reads of the table until its transaction ends, so it must not wait for a
+        # build, and a build that fails must leave the existing indexes in place.
+        async with self._pool.acquire() as conn:
+            # An interrupted run can leave a temporary index behind.
+            for action in actions:
+                await self._drop_index(conn, self._temporary_name(action))
+            try:
+                for action in actions:
+                    if action.spec is not None:
+                        await self._create_index(
+                            conn, self._temporary_name(action), action.spec
+                        )
+                async with conn.transaction():
+                    # Drop everything before renaming: a deleted index and a created
+                    # one can share a PostgreSQL name after truncation.
+                    for action in actions:
+                        await self._drop_index(
+                            conn, _vector_index_name(self._table_name, action.name)
+                        )
+                    for action in actions:
+                        if action.spec is not None:
+                            await self._rename_index(
+                                conn,
+                                self._temporary_name(action),
+                                _vector_index_name(self._table_name, action.name),
                             )
-                    with_clause = (
-                        f" WITH ({', '.join(with_params)})" if with_params else ""
-                    )
-                    sql = (
-                        f"CREATE INDEX {create_index_name} ON {table_name} "
-                        f'USING {action.spec.method} ("{action.spec.column}" {action.spec.op_class})'
-                        f"{with_clause}"
-                    )
-                    await conn.execute(sql)
+            except BaseException:
+                await self._drop_temporary_indexes(conn, actions)
+                raise
+
+    def _temporary_name(self, action: _VectorIndexAction) -> str:
+        return _temporary_index_name(_vector_index_name(self._table_name, action.name))
+
+    async def _drop_temporary_indexes(
+        self,
+        conn: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
+        actions: Sequence[_VectorIndexAction],
+    ) -> None:
+        """Drop the indexes a failed batch built, without hiding why it failed."""
+        try:
+            for action in actions:
+                await self._drop_index(conn, self._temporary_name(action))
+        except Exception:
+            logger.warning(
+                "Failed to drop temporary vector indexes on table %s; "
+                "the next change to these indexes drops them",
+                self._table_name,
+                exc_info=True,
+            )
+
+    async def _drop_index(
+        self,
+        conn: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
+        index_name: str,
+    ) -> None:
+        # `DROP INDEX` must be *schema-qualified*: an unqualified name resolves via
+        # `search_path`, which need not include the table's schema, so the drop
+        # would silently no-op and a later create or rename would collide.
+        await conn.execute(
+            "DROP INDEX IF EXISTS "
+            f"{_qualified_table_name(index_name, self._schema_name)}"
+        )
+
+    async def _rename_index(
+        self,
+        conn: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
+        index_name: str,
+        new_name: str,
+    ) -> None:
+        # The new name is *unqualified*: the index stays in the table's schema.
+        await conn.execute(
+            f"ALTER INDEX {_qualified_table_name(index_name, self._schema_name)} "
+            f'RENAME TO "{new_name}"'
+        )
+
+    async def _create_index(
+        self,
+        conn: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
+        index_name: str,
+        spec: _VectorIndexSpec,
+    ) -> None:
+        with_params: list[str] = []
+        if spec.method == "ivfflat":
+            if spec.lists is not None:
+                with_params.append(f"lists = {spec.lists}")
+        elif spec.method == "hnsw":
+            if spec.m is not None:
+                with_params.append(f"m = {spec.m}")
+            if spec.ef_construction is not None:
+                with_params.append(f"ef_construction = {spec.ef_construction}")
+        with_clause = f" WITH ({', '.join(with_params)})" if with_params else ""
+        # `CREATE INDEX` takes an *unqualified* index name: the index is created in
+        # the table's schema.
+        await conn.execute(
+            f'CREATE INDEX "{index_name}" '
+            f"ON {_qualified_table_name(self._table_name, self._schema_name)} "
+            f'USING {spec.method} ("{spec.column}" {spec.op_class})'
+            f"{with_clause}"
+        )
 
     def reconcile(
         self,
@@ -1596,6 +1664,10 @@ class TableTarget(
         PostgreSQL truncates a name longer than 63 bytes. Declaring two vector
         indexes on this target whose names become the same after truncation
         raises a ``ValueError``.
+
+        Changing a declared index builds the new one next to the old one, which
+        keeps serving queries, then swaps them. The build needs disk space for
+        both.
 
         Args:
             name: Logical index name (defaults to ``column``).
