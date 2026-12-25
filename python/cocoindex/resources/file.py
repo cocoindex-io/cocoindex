@@ -325,11 +325,13 @@ class PatternFilePathMatcher(FilePathMatcher):
         return self._matcher.is_file_included(path.as_posix())
 
 
+# These codecs drop the BOM. The ones with a fixed byte order, such as "utf-16-le",
+# keep it in the text as U+FEFF.
 _BOM_ENCODINGS = [
-    (_codecs.BOM_UTF32_LE, "utf-32-le"),
-    (_codecs.BOM_UTF32_BE, "utf-32-be"),
-    (_codecs.BOM_UTF16_LE, "utf-16-le"),
-    (_codecs.BOM_UTF16_BE, "utf-16-be"),
+    (_codecs.BOM_UTF32_LE, "utf-32"),
+    (_codecs.BOM_UTF32_BE, "utf-32"),
+    (_codecs.BOM_UTF16_LE, "utf-16"),
+    (_codecs.BOM_UTF16_BE, "utf-16"),
     (_codecs.BOM_UTF8, "utf-8-sig"),
 ]
 
