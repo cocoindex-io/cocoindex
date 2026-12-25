@@ -41,6 +41,7 @@ import numpy as np
 
 import cocoindex as coco
 from cocoindex.connectorkits import statediff, target
+from cocoindex.connectorkits._json import json_default
 from cocoindex.connectorkits.fingerprint import fingerprint_object
 from cocoindex._internal.rwlock import RWLock
 import msgspec
@@ -229,7 +230,7 @@ _LEAF_TYPE_MAPPINGS: dict[type, _TypeMapping] = {
 }
 
 # Default mapping for complex types that need JSON encoding
-_JSON_MAPPING = _TypeMapping("TEXT", lambda v: json.dumps(v, default=str))
+_JSON_MAPPING = _TypeMapping("TEXT", lambda v: json.dumps(v, default=json_default))
 
 
 async def _get_type_mapping(
