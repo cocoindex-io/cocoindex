@@ -19,6 +19,7 @@ from typing_extensions import TypeVar as _TypeVar
 _T = _TypeVar("_T")
 
 DEFAULT_QUEUE_SIZE = 1024
+_MAX_BURST = 64
 
 
 def _put_until_stopped(
@@ -89,14 +90,20 @@ async def sync_to_async_iter(
     thread.start()
 
     try:
+        # Only this consumer removes items. Drain short bursts locally, then
+        # await again so a busy producer cannot starve other tasks or cancellation.
+        remaining = 0
         while True:
-            # Wait for items from the queue without blocking the event loop
-            # Free-threaded Python can inherit the caller's context when an
-            # executor lazily starts a worker. Queue waits need no context;
-            # do not leave a component/environment held by an idle worker.
-            is_done_or_error, value = await _contextvars.Context().run(
-                lambda: loop.run_in_executor(None, q.get)
-            )
+            if remaining and not q.empty():
+                is_done_or_error, value = q.get_nowait()
+                remaining -= 1
+            else:
+                # An executor worker must not inherit the consumer's context
+                # when it starts on free-threaded Python.
+                is_done_or_error, value = await _contextvars.Context().run(
+                    lambda: loop.run_in_executor(None, q.get)
+                )
+                remaining = _MAX_BURST - 1
             if is_done_or_error:
                 if isinstance(value, StopIteration):
                     break
