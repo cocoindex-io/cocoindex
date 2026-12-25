@@ -523,6 +523,14 @@ async fn reads_never_trigger_work() {
         outputs(&f.out).len() == 50
     })
     .await;
+    // The rescan that follows arming the watch runs every file's component a
+    // second time. When it starts is up to the machine: over a second after
+    // the catch-up on a busy Windows runner. So wait for the rescan itself,
+    // not for a fixed time: counted before it, the runs double afterwards.
+    wait_for("the armed-watch rescan", Duration::from_secs(20), || {
+        (0..50).all(|i| f.runs_of(&format!("q{i}.txt")) >= 2)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(1000)).await;
     let settled = f.total_runs();
     for _ in 0..5 {
