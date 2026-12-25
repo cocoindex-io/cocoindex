@@ -173,6 +173,7 @@ ci-enabled-optional-deps = [
     "pymysql>=1.1.0",
     "aiohttp>=3.9.0",
     "valkey-glide>=2.5.2; sys_platform != 'win32'",
+    "azure-storage-blob>=12.19.0",
     # The Google Drive and Google Docs connectors' tests, including the OAuth
     # sign-in, run offline.
     "google-api-python-client>=2.0.0",
