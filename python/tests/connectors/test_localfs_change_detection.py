@@ -152,6 +152,36 @@ def test_the_mtime_age_counts_from_when_the_content_was_read(
     assert _outputs == {"a.txt": "version-2"}
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires time.tzset() (POSIX)")
+def test_a_rewrite_in_the_repeated_hour_is_reprocessed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """2025-11-02 01:30 happens twice in America/New_York. The two mtimes are
+    different instants with the same local wall time; the memo must not merge them."""
+    saved = os.environ.get("TZ")
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
+    try:
+        a = tmp_path / "a.txt"
+        a.write_text("version-1")
+        _set_mtime(a, 1_762_061_400.0)  # 2025-11-02T05:30:00Z, 01:30 EDT
+        app = _app("repeated_hour_rewrite", tmp_path)
+        app.update_blocking()
+        assert _outputs == {"a.txt": "version-1"}
+
+        a.write_text("version-2")
+        _set_mtime(a, 1_762_065_000.0)  # 2025-11-02T06:30:00Z, 01:30 EST
+        app.update_blocking()
+        assert _outputs == {"a.txt": "version-2"}
+        assert _runs == ["version-1", "version-2"]
+    finally:
+        if saved is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = saved
+        time.tzset()
+
+
 def test_a_settled_file_is_not_read_again(tmp_path: pathlib.Path) -> None:
     """A file last modified well before it was read is reused on its mtime alone."""
     a = tmp_path / "a.txt"
