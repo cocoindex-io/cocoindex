@@ -331,16 +331,25 @@ fn pooling_from_config(config: &[u8], model_name: &str) -> Result<Pooling> {
             "parse `{POOLING_CONFIG_FILE}` of sentence-transformer model `{model_name}`: {e}"
         ))
     })?;
+    // Current exports store the mode name directly; older exports use
+    // per-mode boolean flags.
     let enabled = |key: &str| config.get(key).and_then(|v| v.as_bool()) == Some(true);
-    if enabled("pooling_mode_cls_token") {
-        Ok(Pooling::Cls)
+    let mode = if let Some(mode) = config.get("pooling_mode") {
+        mode.as_str()
+    } else if enabled("pooling_mode_cls_token") {
+        Some("cls")
     } else if enabled("pooling_mode_mean_tokens") {
-        Ok(Pooling::Mean)
+        Some("mean")
     } else {
-        Err(Error::engine(format!(
+        None
+    };
+    match mode {
+        Some("cls") => Ok(Pooling::Cls),
+        Some("mean") => Ok(Pooling::Mean),
+        _ => Err(Error::engine(format!(
             "sentence-transformer model `{model_name}` uses a pooling mode other than \
              CLS or mean, which `fastembed` does not support"
-        )))
+        ))),
     }
 }
 
@@ -381,6 +390,49 @@ mod tests {
 
     use super::*;
     use crate::entity_resolution::{PairDecision, PairResolver, ResolveOptions, resolve_entities};
+
+    #[test]
+    fn pooling_with_current_mean_config() {
+        let config =
+            br#"{"embedding_dimension": 384, "pooling_mode": "mean", "include_prompt": true}"#;
+        assert!(matches!(
+            pooling_from_config(config, "test-model").unwrap(),
+            Pooling::Mean
+        ));
+    }
+
+    #[test]
+    fn pooling_with_current_cls_config() {
+        let config =
+            br#"{"embedding_dimension": 768, "pooling_mode": "cls", "include_prompt": true}"#;
+        assert!(matches!(
+            pooling_from_config(config, "test-model").unwrap(),
+            Pooling::Cls
+        ));
+    }
+
+    #[test]
+    fn pooling_with_legacy_config() {
+        let mean = br#"{"word_embedding_dimension": 384, "pooling_mode_cls_token": false, "pooling_mode_mean_tokens": true}"#;
+        let cls = br#"{"word_embedding_dimension": 768, "pooling_mode_cls_token": true, "pooling_mode_mean_tokens": false}"#;
+        assert!(matches!(
+            pooling_from_config(mean, "test-model").unwrap(),
+            Pooling::Mean
+        ));
+        assert!(matches!(
+            pooling_from_config(cls, "test-model").unwrap(),
+            Pooling::Cls
+        ));
+    }
+
+    #[test]
+    fn pooling_rejects_unsupported_mode() {
+        let current =
+            br#"{"embedding_dimension": 384, "pooling_mode": "max", "include_prompt": true}"#;
+        let legacy = br#"{"word_embedding_dimension": 384, "pooling_mode_max_tokens": true}"#;
+        assert!(pooling_from_config(current, "test-model").is_err());
+        assert!(pooling_from_config(legacy, "test-model").is_err());
+    }
 
     #[derive(Default)]
     struct CountingModel {
