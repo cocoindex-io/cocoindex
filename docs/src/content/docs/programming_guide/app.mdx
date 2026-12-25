@@ -381,6 +381,8 @@ A plain `Environment::builder().build()` or `App::builder(name).build()` reads n
 
 For details on what the internal database stores and how to tune its LMDB settings (the database grows automatically; `map_size` only sets where it starts), see [Internal Storage](../advanced_topics/internal_storage).
 
+Keep the database for as long as the app's targets exist. To start over, [drop the app](#drop-an-app); don't delete the database by hand. See [Keep the database with its targets](../advanced_topics/internal_storage#keep-the-database-with-its-targets).
+
 ## Lifespan (optional)
 
 A **lifespan function** defines the CocoIndex runtime lifecycle: its setup runs when the runtime starts (<Lang only="python">automatically before the first `app.update()`</Lang><Lang only="rust">in `Environment::from_registered()`, before the state database opens</Lang>), and its cleanup runs when the runtime stops. Use it to configure CocoIndex settings programmatically or to initialize shared resources that processing components can reuse.

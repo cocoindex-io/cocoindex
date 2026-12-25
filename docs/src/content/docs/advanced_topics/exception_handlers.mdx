@@ -102,6 +102,8 @@ CocoIndex's internal database (LMDB) uses transactions, so its own state is alwa
 
 **Recovery is automatic.** On the next app update, CocoIndex computes the current desired state and reconciles against all possible previous states. The target connector converges the target to the correct state regardless of whether the previous commit partially succeeded or never ran.
 
+This recovery reads the internal database, so it does not cover a database that was deleted. See [Keep the database with its targets](./internal_storage#keep-the-database-with-its-targets).
+
 For details on how target handlers deal with multiple possible previous states after an interruption, see [Custom Target Connector — Handle multiple previous states](./custom_target_connector#handle-multiple-previous-states).
 
 ## Monitoring errors
