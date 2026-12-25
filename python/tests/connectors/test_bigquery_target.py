@@ -16,6 +16,10 @@ from cocoindex.connectorkits import target
 from cocoindex.connectors import bigquery
 from cocoindex.connectors.bigquery import _target
 
+from tests import common
+
+coco_env = common.create_test_env(__file__)
+
 BIGQUERY_DB = coco.ContextKey[bigquery.ConnectionConfig]("bigquery_test_db")
 
 
@@ -42,6 +46,13 @@ class TypedRow:
 class OverrideRow:
     id: Annotated[int, bigquery.BigQueryType("NUMERIC")]
     vector: Annotated[list[float], bigquery.BigQueryType("ARRAY<FLOAT64>")]
+
+
+@dataclasses.dataclass
+class EncodedKeyRow:
+    id: uuid.UUID
+    region: Annotated[str, bigquery.BigQueryType("STRING", encoder=str.lower)]
+    text: str
 
 
 class FakeClient:
@@ -307,6 +318,68 @@ def test_row_handler_executes_merge_and_delete(monkeypatch: pytest.MonkeyPatch) 
         (_target.QueryParam("p0", "INT64", 2),),
     )
     assert client.close_count == 1
+
+
+def test_delete_encodes_primary_key_like_merge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FakeClient()
+    monkeypatch.setattr(
+        _target, "_connect", lambda config: FakeConnectionContext(client)
+    )
+    monkeypatch.setattr(
+        _target,
+        "_run_query",
+        lambda client, sql, params=(): client.calls.append((sql, tuple(params))),
+    )
+    coco_env.context_provider.provide(BIGQUERY_DB, _connection_config())
+    row_id = uuid.uuid4()
+    rows = [EncodedKeyRow(id=row_id, region="EU", text="hello")]
+
+    async def declare_rows() -> None:
+        table = await bigquery.mount_table_target(
+            BIGQUERY_DB,
+            "events",
+            await bigquery.TableSchema.from_class(
+                EncodedKeyRow, primary_key=["id", "region"]
+            ),
+            dataset="analytics",
+        )
+        for row in rows:
+            table.declare_row(row=row)
+
+    app = coco.App(
+        coco.AppConfig(
+            name="test_delete_encodes_primary_key_like_merge", environment=coco_env
+        ),
+        declare_rows,
+    )
+    key_params = (
+        _target.QueryParam("p0", "STRING", str(row_id)),
+        _target.QueryParam("p1", "STRING", "eu"),
+    )
+
+    app.update_blocking()
+    merge_call = client.calls[-1]
+    sql, params = merge_call
+    assert sql.startswith("MERGE `analytics.events`")
+    assert params == (*key_params, _target.QueryParam("p2", "STRING", "hello"))
+
+    rows.clear()
+    app.update_blocking()
+    assert client.calls[-1] == (
+        "DELETE FROM `analytics.events` WHERE (`id` = @p0 AND `region` = @p1)",
+        key_params,
+    )
+
+    # "EU" and "eu" encode to the same key, so replacing one with the other must
+    # not delete the row just written.
+    rows.append(EncodedKeyRow(id=row_id, region="EU", text="hello"))
+    app.update_blocking()
+    client.calls.clear()
+    rows[:] = [EncodedKeyRow(id=row_id, region="eu", text="hello")]
+    app.update_blocking()
+    assert client.calls == [merge_call]
 
 
 def test_table_handler_creates_dataset_and_table(
