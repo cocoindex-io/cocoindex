@@ -162,6 +162,8 @@ class FileLike(_ABC, _Generic[ResolvedPathT]):
         Returns:
             The file content as bytes.
         """
+        if size == 0:
+            return b""
         if size < 0:
             if self._cached_content is None:
                 read_at = _time.time()

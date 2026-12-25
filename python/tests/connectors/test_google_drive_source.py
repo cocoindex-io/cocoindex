@@ -165,6 +165,24 @@ async def test_items_key_same_named_files_by_id(
 
 
 @requires_google_drive
+@pytest.mark.asyncio
+async def test_read_zero_bytes_returns_empty_without_partial_read_support() -> None:
+    file = DriveFile(
+        None,
+        DriveFileInfo(
+            file_id="id-1",
+            name="report.txt",
+            mime_type="text/plain",
+            size=5,
+            modified_time=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        ),
+    )
+    assert await file.read(0) == b""
+    with pytest.raises(ValueError, match="Partial reads are not supported"):
+        await file.read(1)
+
+
+@requires_google_drive
 def test_listing_preserves_paths_and_deduplicates_roots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
