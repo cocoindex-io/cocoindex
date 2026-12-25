@@ -78,6 +78,34 @@ class MockMapSubscriber:
         self.ready_called = True
 
 
+class LiveMessageIterator:
+    """Waits for each message, and serves overlapping calls in order."""
+
+    def __init__(self, messages: asyncio.Queue[MockReceiveMessage | None]) -> None:
+        self._messages = messages
+
+    def __aiter__(self) -> LiveMessageIterator:
+        return self
+
+    async def __anext__(self) -> MockReceiveMessage:
+        message = await self._messages.get()
+        if message is None:
+            raise StopAsyncIteration
+        return message
+
+
+class LiveIggyConsumer(MockIggyConsumer):
+    """Consumer of an empty topic that receives messages while it is watched."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        # ``None`` ends the stream.
+        self.live_messages: asyncio.Queue[MockReceiveMessage | None] = asyncio.Queue()
+
+    def iter_messages(self) -> LiveMessageIterator:  # type: ignore[override]
+        return LiveMessageIterator(self.live_messages)
+
+
 class TestPartitionState:
     @pytest.mark.asyncio
     async def test_stores_last_consumed_offset_after_contiguous_completion(
@@ -184,6 +212,30 @@ class TestTopicStream:
         ]
         assert consumer.stored_offsets[-1] == (2, 0)
         assert subscriber.ready_called
+
+    @pytest.mark.asyncio
+    async def test_stream_delivers_messages_that_arrive_after_ready(self) -> None:
+        consumer = LiveIggyConsumer()
+        client = MockIggyClient(consumer, messages_count=0)
+        stream = topic_as_stream(
+            client,  # type: ignore[arg-type]
+            "group",
+            "stream",
+            "topic",
+        )
+        subscriber = MockStreamSubscriber()
+
+        watch_task = asyncio.create_task(stream.watch(subscriber))  # type: ignore[arg-type]
+        await asyncio.sleep(0.05)
+        assert subscriber.ready_called
+        assert subscriber.messages == []
+
+        consumer.live_messages.put_nowait(MockReceiveMessage(payload=b"v1", offset=0))
+        consumer.live_messages.put_nowait(MockReceiveMessage(payload=b"v2", offset=1))
+        consumer.live_messages.put_nowait(None)
+        await asyncio.wait_for(watch_task, timeout=5)
+
+        assert [m.payload() for m in subscriber.messages] == [b"v1", b"v2"]
 
     @pytest.mark.asyncio
     async def test_payloads_view_forwards_bytes(self) -> None:
