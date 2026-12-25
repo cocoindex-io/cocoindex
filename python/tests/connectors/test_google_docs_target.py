@@ -1724,3 +1724,32 @@ def test_whitespace_a_person_adds_is_not_an_edit() -> None:
     ]
     assert _markdown.fingerprint(typed) == _markdown.fingerprint(written)
     assert _markdown.render(typed) == "a **bold** word"
+
+
+def test_pure_insertions_and_deletions_keep_the_first_equal_paragraph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paragraphs = _markdown.parse("A\n\nB\n\nC")
+    a, b, c = paragraphs
+    old = [a, b] * 100
+    new = [a, c, a, b, *old[2:]]
+    matches = [(0, 0), *((i, i + 2) for i in range(1, len(old)))]
+
+    # Count comparisons instead of measuring time on CI.
+    comparisons = 0
+    equal = _markdown.Paragraph.__eq__
+
+    def counted(left: _markdown.Paragraph, right: object) -> bool:
+        nonlocal comparisons
+        comparisons += 1
+        return equal(left, right)
+
+    monkeypatch.setattr(_markdown.Paragraph, "__eq__", counted)
+    assert _docs._lcs(old, new) == matches
+    assert _docs._lcs(new, old) == [(j, i) for i, j in matches]
+    assert comparisons <= 2 * len(new)
+
+
+def test_mixed_paragraph_edits_discard_tentative_matches_after_the_prefix() -> None:
+    a, b, c, d = _markdown.parse("A\n\nB\n\nC\n\nD")
+    assert _docs._lcs([a, b, c], [a, c, b, d]) == [(0, 0), (2, 1)]
