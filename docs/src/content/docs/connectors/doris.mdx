@@ -515,7 +515,7 @@ Python types are automatically mapped to Doris types:
 | `list`, `dict`, nested structs | `JSON` |
 | `NDArray` (with vector schema) | `ARRAY<FLOAT>` |
 
-`bytes` values are decoded as UTF-8 before writing to `STRING`; invalid UTF-8 sequences are replaced.
+`bytes` values are decoded as UTF-8 before writing to `STRING`; invalid UTF-8 sequences are replaced. A `NaN` float is written as `NULL`.
 
 #### DorisType
 
