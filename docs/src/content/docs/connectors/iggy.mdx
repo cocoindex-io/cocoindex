@@ -101,6 +101,10 @@ def topic_as_stream(
     *,
     partition_id: int = 0,
     batch_length: int = 100,
+    poll_interval: timedelta | None = None,
+    polling_retry_interval: timedelta | None = None,
+    init_retries: int | None = None,
+    init_retry_interval: timedelta | None = None,
     allow_replay: bool = False,
     initial_high_watermark: int | None = None,
 ) -> TopicStream
@@ -151,6 +155,12 @@ pub struct IggyPollOptions {
 <RustNote>
 The stream reads every partition of the topic, so it has no `partition_id`. It has no `initial_high_watermark` either: readiness is reached when every partition is read up to the offset it had when the watch started.
 </RustNote>
+
+<Lang only="python">
+
+`poll_interval`, `polling_retry_interval`, `init_retries` and `init_retry_interval` are passed as given to the client's `consumer_group()`, which polls the topic; leave them `None` to keep the Iggy client's defaults. `topic_as_map()` takes the same options.
+
+</Lang>
 
 <Lang only="python">`TopicStream.payloads()` adapts the stream to `LiveStream[bytes]`</Lang><Lang only="rust">`IggyTopicStream::payloads()` adapts the stream to a `LiveStream<Vec<u8>>`</Lang> when the
 processing logic only needs message payload bytes.
@@ -211,6 +221,10 @@ def topic_as_map(
     is_deletion: IsDeleteFn | None = None,
     partition_id: int = 0,
     batch_length: int = 100,
+    poll_interval: timedelta | None = None,
+    polling_retry_interval: timedelta | None = None,
+    init_retries: int | None = None,
+    init_retry_interval: timedelta | None = None,
     allow_replay: bool = False,
     initial_high_watermark: int | None = None,
 ) -> LiveMapFeed[StableKey, ReceiveMessage]
