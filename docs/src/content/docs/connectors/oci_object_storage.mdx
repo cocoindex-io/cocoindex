@@ -148,6 +148,7 @@ def list_objects(
     path_matcher: FilePathMatcher | None = None,
     max_file_size: int | None = None,
     live_stream: LiveStream[bytes] | None = None,
+    logic_version: str | None = None,
 ) -> OCIWalker
 ```
 
@@ -191,6 +192,7 @@ The walker is not an iterator: `list()` returns every matching object, and `item
 - `path_matcher` — Optional filter for files. Patterns are matched against the relative path (after prefix stripping). See [PatternFilePathMatcher](../common_resources/data_types#patternfilepathmatcher).
 - `max_file_size` — Skip objects larger than this size in bytes.
 - `live_stream` — Optional `LiveStream[bytes]` of OCI Object Storage event payloads. When provided, `OCIWalker.items()` returns a [`LiveMapView`](../advanced_topics/live_component#livemapfeed-and-livemapview) that performs an initial scan and continues watching for changes via the supplied stream. See [Live mode](#live-bucket-watching).
+- `logic_version` — Opts a live walker into skipping the startup scan on a rerun whose recorded version matches, relying on the durable `live_stream` to replay the backlog. The version is recorded only after a startup scan in which nothing failed (even when an exception handler absorbed the failure). Bump it whenever the processing logic changes. Leave it `None` (the default) to always scan on startup.
 
 **Returns:** An `OCIWalker` that can be used with `async for` loops.
 
