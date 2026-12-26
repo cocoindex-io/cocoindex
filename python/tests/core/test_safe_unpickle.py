@@ -116,6 +116,41 @@ class TestNumpyRoundtrip:
         np.testing.assert_array_equal(result, arr)
         assert result.dtype == arr.dtype
 
+    # cocoindex-io/cocoindex#2968: numpy pickles these via
+    # multiarray._reconstruct instead of numeric._frombuffer.
+    @pytest.mark.parametrize(
+        "arr",
+        [
+            pytest.param(np.arange(6.0).reshape(2, 3)[:, :2], id="column_slice"),
+            pytest.param(np.arange(6.0).reshape(2, 3)[:, 0], id="single_column"),
+            pytest.param(np.arange(6.0)[::2], id="step"),
+            pytest.param(np.arange(6.0)[::-1], id="reversed"),
+            pytest.param(np.array(["2026-01-01"], dtype="M8[D]"), id="datetime64"),
+            pytest.param(np.array([1, 2], dtype="m8[s]"), id="timedelta64"),
+            pytest.param(np.array([1, "a", None], dtype=object), id="object"),
+        ],
+    )
+    def test_reconstruct_ndarray_roundtrip(self, arr: Any) -> None:
+        # Plain pickle.dumps: a record an earlier version wrote without checks.
+        assert b"_reconstruct" in pickle.dumps(arr, 5)
+        for data in (serialize(arr), pickle.dumps(arr, 5)):
+            result = deserialize(data)
+            np.testing.assert_array_equal(result, arr)
+            assert result.dtype == arr.dtype
+
+    @pytest.mark.parametrize("root", ["numpy.core", "numpy._core"])
+    def test_reconstruct_registered_for_numpy_1_and_2(self, root: str) -> None:
+        """A record written under numpy 1.x loads under 2.x, and vice versa."""
+        reader = _RestrictedUnpickler(io.BytesIO())
+        assert callable(reader.find_class(f"{root}.multiarray", "_reconstruct"))
+
+    def test_object_array_elements_still_restricted(self) -> None:
+        """The reader still checks each global inside an object array."""
+        data = pickle.dumps(np.array([_Unregistered(42)], dtype=object), 5)
+        with pytest.raises(DeserializationError) as exc_info:
+            deserialize(data)
+        assert "_Unregistered" in str(exc_info.value.__cause__)
+
 
 class TestRegisteredTypes:
     def test_dataclass_roundtrip(self) -> None:
@@ -281,15 +316,13 @@ class TestNumpyScalarClasses:
     def test_strict_writer_refuses_reduce_function_reader_would_reject(self) -> None:
         """The strict check round-trips pickle bytes through the restricted reader.
 
-        A non-contiguous array pickles via numpy._core.multiarray._reconstruct,
+        A numpy scalar instance pickles via numpy._core.multiarray.scalar,
         which the restricted reader rejects — the strict check must refuse it
         on the writing run instead.
         """
         enable_strict_serialize()
-        arr = np.arange(6).reshape(2, 3)[:, 0]
-        assert not arr.flags["C_CONTIGUOUS"]
         with pytest.raises(pickle.PicklingError, match="not registered"):
-            _strict_pickle_dumps(arr)
+            _strict_pickle_dumps(np.float32(1.5))
 
     def test_strict_writer_refuses_ellipsis_reader_would_reject(self) -> None:
         """Ellipsis pickles as a builtins global the restricted reader rejects,

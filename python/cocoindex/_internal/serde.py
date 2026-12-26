@@ -113,20 +113,23 @@ def _register_builtin_types() -> None:
         _UNPICKLE_SAFE_GLOBALS[(_scalar_sub.__module__, _scalar_sub.__qualname__)] = (
             _scalar_sub
         )
-    _numeric = None
-    for _root_name in ("_core", "core"):
-        _root = getattr(np, _root_name, None)
-        if _root is None:
-            continue
-        _candidate = getattr(_root, "numeric", None)
-        if _candidate is not None:
-            _numeric = _candidate
-            break
-    if _numeric is not None:
-        _frombuffer = getattr(_numeric, "_frombuffer", None)
-        if _frombuffer is not None:
-            _UNPICKLE_SAFE_GLOBALS[("numpy.core.numeric", "_frombuffer")] = _frombuffer
-            _UNPICKLE_SAFE_GLOBALS[("numpy._core.numeric", "_frombuffer")] = _frombuffer
+    # Functions numpy names when it pickles an ndarray: `_frombuffer` for
+    # contiguous arrays, `_reconstruct` for the rest (non-contiguous views,
+    # datetime64/timedelta64 and object arrays). `_reconstruct` only creates an
+    # empty array; globals inside an object array still go through find_class.
+    # Registered under both module paths, so records written under numpy 1.x
+    # load under 2.x and vice versa.
+    for _submodule, _name in (
+        ("numeric", "_frombuffer"),
+        ("multiarray", "_reconstruct"),
+    ):
+        for _root_name in ("_core", "core"):
+            _module = getattr(getattr(np, _root_name, None), _submodule, None)
+            _func = getattr(_module, _name, None)
+            if _func is not None:
+                _UNPICKLE_SAFE_GLOBALS[(f"numpy.core.{_submodule}", _name)] = _func
+                _UNPICKLE_SAFE_GLOBALS[(f"numpy._core.{_submodule}", _name)] = _func
+                break
 
 
 _register_builtin_types()
