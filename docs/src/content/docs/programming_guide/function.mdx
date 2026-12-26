@@ -1103,6 +1103,8 @@ The parameter after the `&Ctx` is the batched one. Every other parameter is pass
 
 Some batch failures depend on the batch's composition rather than any single input — e.g. a provider's per-request token or payload limit, or one input the provider rejects. No fixed `max_batch_size` can rule these out. <Lang only="python">When the function body hits such a failure, raise `coco.RetryWithSmallerBatch` from it: CocoIndex halves the batch and retries each half, recursing down to single items. At size 1, the wrapped original error is raised as that item's own failure — so one bad input fails only its own caller, while the rest of the batch still succeeds. There is no need to check the batch size before raising: at size 1 the engine simply unwraps the signal and raises the original error.</Lang><Lang only="rust">When the function body hits such a failure, return `Error::retry_with_smaller_batch(cause)` from it: CocoIndex halves the batch and retries each half, recursing down to single items. At size 1, `cause` becomes that item's own failure — so one bad input fails only its own caller, while the rest of the batch still succeeds. There is no need to check the batch size before returning it: at size 1 the engine simply unwraps the signal and fails that caller with `cause`.</Lang>
 
+Return one result per input, in input order. CocoIndex checks the result count of each retried batch separately. If one half returns too few or too many results, only the calls in that half fail.
+
 {/* Rust: rust/sdk/SHOWCASE.md "Batch item-shaped calls", verified against rust/sdk/cocoindex/tests/it/batching_runner.rs (`Error::retry_with_smaller_batch`) */}
 <LangTabs>
 <Fragment slot="python">
