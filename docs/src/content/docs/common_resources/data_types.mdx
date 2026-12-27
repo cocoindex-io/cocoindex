@@ -336,7 +336,7 @@ let matcher = PatternFilePathMatcher::new(
 
 </Lang>
 
-Directory traversal honors negations correctly: a directory excluded by a normal pattern is still traversed when a `!` pattern could match its contents, so the kept paths inside it are reachable.
+Directory traversal honors negations correctly: a directory excluded by a normal pattern is still traversed when a `!` pattern could match its contents, so the kept paths inside it are reachable. That includes a `!` pattern with wildcards, such as `!**/.github/workflows/*.yml`. The exception is a directory that only a leading wildcard stands for: `!**/.env.example` could match inside any directory, so it doesn't cause excluded directories to be traversed.
 
 ## Chunk
 
