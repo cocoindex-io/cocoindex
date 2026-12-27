@@ -73,6 +73,7 @@ The `SentenceTransformerEmbedder` class is a wrapper around SentenceTransformer 
 
 - Implements `VectorSchemaProvider` to supply vector schema information to CocoIndex connectors
 - Handles model caching and thread-safe GPU access automatically
+- Runs each batch on the GPU the [GPU runner](../programming_guide/function#runner) assigned it, so with several GPUs, batches running at the same time run on different cards, each GPU in use holding its own copy of the model. Pass `device` (such as `"cuda:1"` or `"cpu"`) to keep the model on one device instead
 - Provides an `embed()` method
 - Returns typed NumPy arrays
 
