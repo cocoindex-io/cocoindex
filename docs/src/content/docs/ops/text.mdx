@@ -347,6 +347,8 @@ Note that `.h` maps to C++, not C — the C++ grammar also parses C headers. Pas
 
 110 additional languages use separator-based splitting (e.g. `"elixir"`, `"erlang"`, `"haskell"`, `"nix"`, `"perl"`, `"powershell"`, `"proto"`, `"zig"`, and more). A <Lang only="python">`language=`</Lang><Lang only="rust">`language`</Lang> value that matches no known language also falls back to separator-based splitting rather than <Lang only="python">raising</Lang><Lang only="rust">failing</Lang>.
 
+Separator-based splitting keeps the punctuation a separator starts with. A chunk that ends at a sentence boundary ends with its period, and a list item's `- ` stays at the start of the chunk it begins. Only the whitespace between two chunks is dropped. A [custom language](#customlanguageconfig)'s separators are delimiters instead: a chunk boundary drops their text.
+
 ### `CustomLanguageConfig`
 
 Define custom language splitting rules.
