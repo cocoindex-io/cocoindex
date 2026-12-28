@@ -208,9 +208,13 @@ Here `app_main` is async because it uses mounting APIs (`mount_each`), while `pr
 Run the app with either an async or sync entry point:
 
 ```python
+import asyncio
+
+import cocoindex as coco
+
 # Async entry point
 async def main():
-    await app.update(report_to_stdout=True)
+    await coco.show_progress(app.update())
 
 asyncio.run(main())
 ```
