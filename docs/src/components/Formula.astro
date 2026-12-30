@@ -1,0 +1,18 @@
+---
+// A formula on a line of its own, centered in the text column. Write the
+// formula as Markdown inside the tags, so that the Markdown twin of the page
+// keeps it.
+---
+<div class="formula"><slot /></div>
+
+<style>
+  .formula {
+    max-width: var(--measure);
+    margin: 20px 0;
+    text-align: center;
+  }
+  :global(.prose) .formula :global(p) {
+    margin: 0;
+    font-size: 1.125rem;
+  }
+</style>

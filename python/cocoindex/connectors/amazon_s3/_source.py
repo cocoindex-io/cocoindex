@@ -25,6 +25,7 @@ from cocoindex._internal.extras import install_hint
 
 try:
     from aiobotocore.client import AioBaseClient  # type: ignore[import-untyped]
+    from botocore.exceptions import ClientError  # type: ignore[import-untyped]
 except ImportError as e:
     raise ImportError(
         "aiobotocore is required to use the Amazon S3 source connector. "
@@ -254,9 +255,16 @@ async def read(client: AioBaseClient, uri: str, size: int = -1) -> bytes:
         return b""
 
     if size >= 0:
-        response = await client.get_object(
-            Bucket=bucket_name, Key=key, Range=f"bytes=0-{size - 1}"
-        )
+        try:
+            response = await client.get_object(
+                Bucket=bucket_name, Key=key, Range=f"bytes=0-{size - 1}"
+            )
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "InvalidRange":
+                # A range read of a zero-byte object is not satisfiable; its
+                # first bytes are no bytes.
+                return b""
+            raise
     else:
         response = await client.get_object(Bucket=bucket_name, Key=key)
     async with response["Body"] as stream:

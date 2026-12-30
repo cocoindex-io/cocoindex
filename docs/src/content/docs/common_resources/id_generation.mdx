@@ -37,6 +37,17 @@ The same distinction applies to `generate_uuid` vs `UuidGenerator`.
 Every ID function takes the component's `Ctx` first: the memo that keeps an ID stable belongs to the processing component, and in Rust the context is explicit.
 </RustNote>
 
+## When a component's path changes
+
+The memo that keeps an ID stable is stored under the [path of the processing component](../programming_guide/processing_component) that generated it. When that path changes, every ID and UUID generated in the component is new, even if the content and every `dep` stay the same.
+
+The common case is a renamed or moved source file. <Lang only="python">`mount_each()`</Lang><Lang only="rust">`mount_each!`</Lang> over [`items()`](../connectors/localfs#keyed-iteration-with-items) keys each component by the file's relative path, so the file at its new path is a new component. Its chunks get new IDs, and the rows with the old IDs are deleted from the target.
+
+If an ID has to stay the same across a rename, use one of these instead:
+
+- Key the component by a value that doesn't change with the file's path, such as a document ID that comes with the source data.
+- Compute the ID from the content yourself, for example as a version 5 UUID of the chunk text. Use this only when the text is unique across the whole target. Equal content gets an equal ID, so two components that hold the same text declare the same row, and CocoIndex reports no error. The row can then be deleted when one of them no longer declares it, although the other still does.
+
 ## generate_id / generate_uuid
 
 <Lang only="python">`generate_id` is an async function and `generate_uuid` a sync one;</Lang><Lang only="rust">Async functions that</Lang> <Lang only="python">both</Lang> return the **same** ID/UUID for the **same** `dep` value. These are idempotent: calling multiple times with identical `dep` yields identical results.

@@ -143,7 +143,7 @@ impl ComponentProcessor<PyEngineProfile> for PyComponentProcessor {
         // All are `None` on cache miss, all non-None on cache hit.
         let py_comp_ctx = PyComponentProcessorContext(comp_ctx.clone());
         let (py_positional, py_context, py_data_deps): (Py<PyAny>, Py<PyAny>, Py<PyAny>) =
-            Python::attach(|py| -> Result<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+            py_attach(|py| -> Result<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
                 match stored_states {
                     Some(payload) => {
                         let positional_list = pyo3::types::PyList::new(
@@ -176,7 +176,7 @@ impl ComponentProcessor<PyEngineProfile> for PyComponentProcessor {
 
         Ok(futures::future::Either::Right(async move {
             let result = fut.await?;
-            Python::attach(|py| -> PyResult<_> {
+            py_attach(|py| -> PyResult<_> {
                 // Handler returns a flat tuple starting with
                 // (new_positional, new_context_dict, can_reuse, states_changed,
                 // new_data_deps); see `StateMethodsResult` in function.py.

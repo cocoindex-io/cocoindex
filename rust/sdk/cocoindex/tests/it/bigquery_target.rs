@@ -421,7 +421,7 @@ async fn bigquery_service_account_exchanges_a_signed_jwt_for_a_token() -> Result
         .mount(&server)
         .await;
 
-    let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+    let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
     let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let key_path = tmp.path().join("sa.json");

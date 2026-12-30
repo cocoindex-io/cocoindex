@@ -597,6 +597,12 @@ table.declare_row(&ctx, &row)?;
 
 CocoIndex writes rows in batches: each upsert or delete statement carries up to 2,000 rows, and the statements of a batch run concurrently over the pool.
 
+:::caution[A batch is not atomic]
+The statements of a batch each take their own connection from the pool and commit on their own. Nothing wraps them in one transaction, so while a batch is being applied a reader of the table can see some of its rows and not others.
+
+A statement that fails does not undo the statements that already committed. CocoIndex retries the failed work on the next run, which finishes the batch.
+:::
+
 #### Vector indexes (attachment)
 
 Declare a pgvector index on a vector column of the table. CocoIndex tracks the index spec and automatically creates, recreates, or drops the index as needed.
@@ -930,6 +936,8 @@ Unsigned integers map to the next signed width (`u32` to `bigint`, `u64` to `big
 
 :::note[U+0000 (NUL) in strings]
 U+0000 (NUL) is a valid Unicode codepoint, but Postgres cannot store it — neither in `text`-family columns nor inside strings in `jsonb` (the `\u0000` escape is rejected at parse time). CocoIndex automatically strips U+0000 from strings before writing to Postgres, recursively for nested strings and dict keys in `jsonb` payloads. For example, `"Hello\0World"` is written as `"HelloWorld"`.
+
+Two keys of one dict that become equal once U+0000 is stripped, such as `"a\0b"` and `"ab"`, keep only one value<Lang only="python">, the later key's</Lang>, as Postgres does for duplicate keys in `jsonb` input.
 :::
 
 <Lang only="python">

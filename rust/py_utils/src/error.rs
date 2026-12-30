@@ -1,3 +1,4 @@
+use crate::attach::py_attach;
 use cocoindex_utils::error::{CError, CResult, ClientErrorKind};
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
@@ -31,7 +32,7 @@ impl Display for HostedPyErr {
 impl Debug for HostedPyErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let err = &self.0;
-        Python::attach(|py| {
+        py_attach(|py| {
             let full_trace: PyResult<String> = (|| {
                 let exc = err.value(py);
                 let traceback = PyModule::import(py, "traceback")?;
@@ -68,7 +69,7 @@ impl std::error::Error for HostedPyErr {
 
 impl cocoindex_utils::error::HostError for HostedPyErr {
     fn is_cancelled(&self) -> bool {
-        Python::attach(|py| {
+        py_attach(|py| {
             let Ok(asyncio) = PyModule::import(py, "asyncio") else {
                 return false;
             };
@@ -84,7 +85,7 @@ impl cocoindex_utils::error::HostError for HostedPyErr {
         // (type + value + traceback), so every batch residual recipient gets
         // the original error — catchable by type, with the full Python
         // traceback intact — instead of a flattened string.
-        Python::attach(|py| Some(Box::new(HostedPyErr(self.0.clone_ref(py))) as _))
+        py_attach(|py| Some(Box::new(HostedPyErr(self.0.clone_ref(py))) as _))
     }
 }
 
@@ -112,7 +113,7 @@ pub fn cerror_to_pyerr(err: CError) -> PyErr {
             any.downcast_ref::<PyErr>()
         };
         if let Some(py_err) = py_err {
-            return Python::attach(|py| {
+            return py_attach(|py| {
                 let py_err = py_err.clone_ref(py);
                 add_context_notes(py, &py_err, &err);
                 py_err
@@ -125,7 +126,7 @@ pub fn cerror_to_pyerr(err: CError) -> PyErr {
     // `except CancelledError` uniformly without string-matching the
     // Rust error message.
     if err.is_cancelled() {
-        return Python::attach(|py| {
+        return py_attach(|py| {
             let msg = format!("{}", err);
             match py
                 .import("asyncio")

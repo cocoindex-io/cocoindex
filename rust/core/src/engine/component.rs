@@ -13,9 +13,9 @@ use crate::engine::context::{
 use crate::engine::deadline::DeadlineContext;
 use crate::engine::execution::{
     ChildDeletes, OpenDescendantsVerdict, RestoredComponentMemo, cleanup_tombstone,
-    delete_component_memo, eager_existence_upsert, post_submit_for_build, submit,
-    update_component_memo_states, use_or_invalidate_component_memoization,
-    validate_open_descendants,
+    delete_component_memo, eager_existence_upsert, live_cycle_component_is_mounted,
+    post_submit_for_build, submit, update_component_memo_states,
+    use_or_invalidate_component_memoization, validate_open_descendants,
 };
 use crate::engine::profile::EngineProfile;
 use crate::engine::stats::ProcessingStats;
@@ -760,6 +760,9 @@ enum GuardedRun<Prof: EngineProfile> {
     /// The body did not run: a run with the same memo key completed under the
     /// permit while this one waited for it, and its memo was reused.
     Reused(ComponentRunOutcome, ComponentBuildOutput<Prof>),
+    /// The body did not run: the run is a cycle of a live component that was
+    /// deleted (see `ComponentProcessorContext::is_live_cycle`).
+    Deleted,
     /// The body ran (build mode), or the component was deleted (delete mode).
     Executed {
         children_outcome: ComponentRunOutcome,
@@ -1089,6 +1092,24 @@ impl<Prof: EngineProfile> Component<Prof> {
         &self,
     ) -> Option<Arc<crate::engine::live_component::LiveComponentState<Prof>>> {
         self.inner.live_state.lock().clone()
+    }
+
+    /// Uninstall `state` if it is still this component's live state; whether
+    /// it was.
+    pub(crate) fn clear_live_state_if(
+        &self,
+        state: &Arc<crate::engine::live_component::LiveComponentState<Prof>>,
+    ) -> bool {
+        let mut live_state = self.inner.live_state.lock();
+        if live_state
+            .as_ref()
+            .is_some_and(|installed| Arc::ptr_eq(installed, state))
+        {
+            *live_state = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// True while a processing task is in flight on this component or any
@@ -1495,8 +1516,15 @@ impl<Prof: EngineProfile> Component<Prof> {
                 // that existence ⊇ tracked state and eliminates the
                 // dual-writer conflict with the parent's commit-time
                 // existence reconciliation. See `internal_states.md` §3.1.
+                // A live component's cycle checks the bit instead: written at
+                // mount, it is gone once the component is deleted, and the
+                // cycle stops rather than bring it back.
                 if processor_context.mode() == ComponentProcessingMode::Build {
-                    eager_existence_upsert(processor_context).await?;
+                    if !processor_context.is_live_cycle() {
+                        eager_existence_upsert(processor_context).await?;
+                    } else if !live_cycle_component_is_mounted(processor_context).await? {
+                        return Ok(GuardedRun::Deleted);
+                    }
                 }
 
                 // Eagerly load all function-memo and user-state entries for
@@ -1753,6 +1781,17 @@ impl<Prof: EngineProfile> Component<Prof> {
                 });
                 Ok((outcome, Some(output)))
             }
+            Ok(GuardedRun::Deleted) => {
+                // Counted as a run that changed nothing, not as a failure, and
+                // returned as cancelled: an incomplete run that reports no error.
+                processing_stats.update(final_processor_name, |stats| {
+                    if reported_processor_name.is_none() {
+                        stats.num_execution_starts += 1;
+                    }
+                    stats.num_unchanged += 1;
+                });
+                Err(Error::cancelled())
+            }
             Ok(GuardedRun::Executed {
                 children_outcome,
                 build_output,
@@ -1872,7 +1911,7 @@ impl<Prof: EngineProfile> Component<Prof> {
 mod tests {
     use super::{
         ActivityGuard, Component, ComponentBgChildReadiness, ComponentProcessor,
-        ComponentProcessorInfo, ComponentRunOutcome, StatsGroup,
+        ComponentProcessorInfo, ComponentRunOutcome, RunCompleteness, StatsGroup,
     };
     use crate::engine::app::{App, AppUpdateOptions};
     use crate::engine::context::{
@@ -1888,7 +1927,9 @@ mod tests {
         declare_target_state, declare_target_state_with_child, register_root_target_state_provider,
         submit,
     };
-    use crate::engine::live_component::{MountLiveResult, mount_live_prepare};
+    use crate::engine::live_component::{
+        LiveComponentController, MountLiveResult, mount_live_prepare,
+    };
     use crate::engine::profile::{DataDepsValidation, EngineProfile, Persist};
     use crate::engine::stats::ProcessingStats;
     use crate::engine::target_state::{
@@ -1902,6 +1943,7 @@ mod tests {
     use crate::state_store::test_support::hold_write_batch;
     use async_trait::async_trait;
     use cocoindex_utils::fingerprint::Fingerprint;
+    use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2097,6 +2139,7 @@ mod tests {
                 reject: false,
                 change_only: false,
                 plans_deletes: false,
+                attachment_types: &[],
             }
         }
     }
@@ -2157,6 +2200,9 @@ mod tests {
         /// hold, and a deletion for one no longer declared.
         change_only: bool,
         plans_deletes: bool,
+        /// The attachment types it reports, each served by a handler that
+        /// shares this one's counter and sink.
+        attachment_types: &'static [&'static str],
     }
 
     impl TargetHandler<TestProfile> for CountingHandler {
@@ -2194,6 +2240,24 @@ mod tests {
                 tracking_record: desired_target_state.map(|_| TestData(Vec::new())),
                 child_invalidation: None,
             }))
+        }
+
+        fn attachments(&self) -> crate::prelude::Result<Vec<(Arc<str>, CountingHandler)>> {
+            Ok(self
+                .attachment_types
+                .iter()
+                .map(|att_type| {
+                    let handler = CountingHandler {
+                        reconcile_calls: self.reconcile_calls.clone(),
+                        sink: self.sink.clone(),
+                        reject: false,
+                        change_only: false,
+                        plans_deletes: false,
+                        attachment_types: &[],
+                    };
+                    (Arc::from(*att_type), handler)
+                })
+                .collect())
         }
     }
 
@@ -3239,6 +3303,7 @@ mod tests {
                                 reject: false,
                                 change_only: false,
                                 plans_deletes: false,
+                                attachment_types: &[],
                             },
                         )?;
                         *child_provider.lock().unwrap() = Some(declare_target_state_with_child(
@@ -3287,6 +3352,7 @@ mod tests {
                             reject: false,
                             change_only: false,
                             plans_deletes: false,
+                            attachment_types: &[],
                         },
                     )?;
                     declare_target_state(
@@ -3422,6 +3488,7 @@ mod tests {
                         reject: false,
                         change_only: true,
                         plans_deletes: true,
+                        attachment_types: &[],
                     },
                 )?;
                 if with_kid {
@@ -3599,6 +3666,232 @@ mod tests {
         );
     }
 
+    /// A live component `p` under the app's root, mounted by an update that
+    /// counts its runs in the returned stats. The context is the mounting run's.
+    async fn mount_live_parent(
+        app: &App<TestProfile>,
+    ) -> (
+        ComponentProcessorContext<TestProfile>,
+        LiveComponentController<TestProfile>,
+        ProcessingStats,
+    ) {
+        let stats = ProcessingStats::new();
+        let ctx = Component::new(app.app_ctx().clone(), StablePath::root(), None)
+            .new_processor_context_for_build(
+                None,
+                stats.clone(),
+                false,
+                true,
+                None,
+                Arc::new(()),
+                None,
+                None,
+            )
+            .unwrap();
+        let path = key_path(ctx.component(), "p");
+        let MountLiveResult { controller, .. } =
+            mount_live_prepare(&ctx, &FnCallContext::default(), path, true)
+                .unwrap()
+                .unwrap()
+                .complete()
+                .await
+                .unwrap();
+        (ctx, controller, stats)
+    }
+
+    async fn node_type(app: &App<TestProfile>, path: &StablePath) -> Option<StablePathNodeType> {
+        let (parent, key) = path.as_ref().split_parent().unwrap();
+        app.app_ctx()
+            .persisting_app_store()
+            .read_path_node_type(parent, key)
+            .await
+            .unwrap()
+    }
+
+    /// A live component deleted through its parent's `delete` stops: its
+    /// `process_live` is dropped, and it is no longer the component's live
+    /// state.
+    #[tokio::test]
+    async fn a_deleted_live_component_stops() {
+        let (app, _dir) = test_app("deleted_live_component_stops").await;
+        let (_ctx, parent, _stats) = mount_live_parent(&app).await;
+        let child_path = key_path(parent.component(), "c");
+        let child = parent
+            .mount_inner_live(child_path.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .controller;
+        let (alive_tx, mut alive_rx) = tokio::sync::oneshot::channel::<()>();
+        child.start(async move {
+            let _alive = alive_tx;
+            std::future::pending::<crate::prelude::Result<()>>().await
+        });
+
+        parent
+            .delete(child_path.clone(), None)
+            .await
+            .unwrap()
+            .ready()
+            .await
+            .unwrap();
+
+        assert!(child.state().cancellation_token().is_cancelled());
+        assert!(
+            matches!(
+                alive_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "the delete must drop the component's `process_live`"
+        );
+        assert!(child.component().live_state().is_none());
+        assert_eq!(node_type(&app, &child_path).await, None);
+    }
+
+    /// A cycle of a live component that finds its existence entry gone, as a
+    /// delete leaves it before it runs, runs nothing: the body does not run,
+    /// the entry is not written back, and the run counts as unchanged, not as
+    /// an error.
+    #[tokio::test]
+    async fn a_cycle_of_a_deleted_live_component_runs_nothing() {
+        let (app, _dir) = test_app("cycle_of_deleted_live_component").await;
+        let (_ctx, parent, stats) = mount_live_parent(&app).await;
+        let child_path = key_path(parent.component(), "c");
+        let child = parent
+            .mount_inner_live(child_path.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .controller;
+        let processor = |body_started: &Arc<AtomicBool>| {
+            TestProcessor::new(
+                "cycle",
+                Fingerprint::from(&"cycle_of_deleted_live_component").unwrap(),
+                body_started.clone(),
+                false,
+            )
+            .without_memo()
+        };
+        let first_body_started = Arc::new(AtomicBool::new(false));
+        child
+            .update_full(processor(&first_body_started), None)
+            .await
+            .unwrap();
+        assert!(first_body_started.load(Ordering::SeqCst));
+
+        let app_store = app.app_ctx().persisting_app_store().clone();
+        let (parent_path, key) = child_path.as_ref().split_parent().unwrap();
+        let (parent_path, key): (StablePath, StableKey) = (parent_path.into(), key.clone());
+        let store = app_store.clone();
+        app_store
+            .run_txn(move |wtxn| {
+                let store = store.clone();
+                let parent_path = parent_path.clone();
+                let key = key.clone();
+                Box::pin(
+                    async move { store.delete_child_existence(wtxn, &parent_path, &key).await },
+                )
+            })
+            .await
+            .unwrap();
+
+        let second_body_started = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            child
+                .update_full(processor(&second_body_started), None)
+                .await
+                .unwrap(),
+            RunCompleteness::Incomplete
+        );
+        assert!(!second_body_started.load(Ordering::SeqCst));
+        assert_eq!(
+            node_type(&app, &child_path).await,
+            None,
+            "the cycle must not write the entry back"
+        );
+        let counts = stats.snapshot().stats.get("cycle").cloned().unwrap();
+        assert_eq!(counts.num_execution_starts, 2);
+        assert_eq!(counts.num_unchanged, 1);
+        assert_eq!(counts.num_errors, 0);
+    }
+
+    /// A live component that `mount_inner_live` mounts at a subpath takes the
+    /// place of the subpath's earlier ops: it waits for the running one, and a
+    /// delete queued before it does not run after it, which would delete the
+    /// component it mounted.
+    #[tokio::test]
+    async fn a_live_mount_supersedes_the_delete_queued_before_it() {
+        let (app, _dir) = test_app("live_mount_supersedes_queued_delete").await;
+        let (_ctx, parent, _stats) = mount_live_parent(&app).await;
+        let child_path = key_path(parent.component(), "c");
+        parent
+            .mount_inner_live(child_path.clone())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A running update of the subpath keeps the delete after it queued.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let body_started = Arc::new(AtomicBool::new(false));
+        let blocking = TestProcessor::new(
+            "blocking",
+            Fingerprint::from(&"live_mount_supersedes_queued_delete").unwrap(),
+            body_started.clone(),
+            false,
+        )
+        .without_memo()
+        .with_on_process({
+            let release = release.clone();
+            Arc::new(move |_ctx| {
+                let release = release.clone();
+                Box::pin(async move {
+                    release.notified().await;
+                    Ok(TestData(b"ret".to_vec()))
+                })
+            })
+        });
+        let update = parent
+            .update(child_path.clone(), blocking, None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !body_started.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let delete = parent.delete(child_path.clone(), None).await.unwrap();
+
+        let mut mount = tokio::spawn({
+            let parent = parent.clone();
+            let child_path = child_path.clone();
+            async move { parent.mount_inner_live(child_path).await }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut mount)
+                .await
+                .is_err(),
+            "the mount must wait for the subpath's running update"
+        );
+        release.notify_one();
+        update.ready().await.unwrap();
+        delete.ready().await.unwrap();
+        let child = mount.await.unwrap().unwrap().unwrap().controller;
+
+        assert!(!child.state().cancellation_token().is_cancelled());
+        assert!(
+            child
+                .component()
+                .live_state()
+                .is_some_and(|state| Arc::ptr_eq(&state, child.state()))
+        );
+        assert_eq!(
+            node_type(&app, &child_path).await,
+            Some(StablePathNodeType::Component)
+        );
+    }
+
     /// Within one preview, a component declaring a target state that another
     /// component of the run declared earlier plans to take it over, as an
     /// update would: the earlier component committed into the run's handle,
@@ -3630,6 +3923,7 @@ mod tests {
                 reject: false,
                 change_only: false,
                 plans_deletes: false,
+                attachment_types: &[],
             },
         )
         .unwrap();
@@ -3807,6 +4101,143 @@ mod tests {
         );
     }
 
+    /// A handler reporting `attachment_types`. It and the attachment handlers
+    /// it reports each hold a clone of `counter`, so [`handlers_alive`] tells
+    /// how many of them are left.
+    fn handler_with_attachments(
+        counter: &Arc<AtomicUsize>,
+        attachment_types: &'static [&'static str],
+    ) -> CountingHandler {
+        CountingHandler {
+            reconcile_calls: counter.clone(),
+            sink: TargetActionSinkKeeper::new(NoopSink::default()),
+            reject: false,
+            change_only: false,
+            plans_deletes: false,
+            attachment_types,
+        }
+    }
+
+    fn handlers_alive(counter: &Arc<AtomicUsize>) -> usize {
+        Arc::strong_count(counter) - 1
+    }
+
+    /// A provider and its attachment providers go, with their handlers, once
+    /// the registries that held them are gone. A provider holds its
+    /// attachment providers, and none of them holds it back, which would keep
+    /// both alive for good.
+    #[test]
+    fn a_provider_and_its_attachment_providers_go_with_their_registry() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut registry = TargetStateProviderRegistry::<TestProfile>::default();
+        let tables = registry
+            .register_root(
+                "tables".to_string(),
+                handler_with_attachments(&counter, &["index", "trigger"]),
+            )
+            .unwrap();
+        // As a container's child provider: registered without a handler,
+        // which the run fulfills once the container's sink has provided it.
+        let rows = registry
+            .register_lazy(&tables, StableKey::Str(Arc::from("t1")))
+            .unwrap();
+        rows.fulfill_handler(
+            handler_with_attachments(&counter, &["index", "trigger"]),
+            &mut registry,
+        )
+        .unwrap();
+        // The two providers, and two attachment providers under each.
+        assert_eq!(registry.providers.size(), 6);
+        assert_eq!(handlers_alive(&counter), 6);
+
+        drop((tables, rows, registry));
+        assert_eq!(handlers_alive(&counter), 0);
+    }
+
+    /// What a provider reports of its place under its root provider is
+    /// recorded when it is created, so it holds for a provider whose
+    /// ancestors are gone too: its depth, its stable keys from the root down,
+    /// and the names of the provider-only segments up to the nearest provider
+    /// backed by a declared target state.
+    #[test]
+    fn a_provider_reports_its_ancestry() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut registry = TargetStateProviderRegistry::<TestProfile>::default();
+        let symbol = |name: &str| StableKey::Symbol(Arc::from(name));
+        let tables = registry
+            .register_root(
+                "tables".to_string(),
+                handler_with_attachments(&counter, &["trigger"]),
+            )
+            .unwrap();
+        let rows = registry
+            .register_lazy(&tables, StableKey::Str(Arc::from("t1")))
+            .unwrap();
+        rows.fulfill_handler(
+            handler_with_attachments(&counter, &["index"]),
+            &mut registry,
+        )
+        .unwrap();
+        let attachment = |parent: &TargetStateProvider<TestProfile>, att_type: &str| {
+            registry
+                .providers
+                .get(&parent.target_state_path().concat(&symbol(att_type)))
+                .expect("registered with its parent")
+                .clone()
+        };
+        // An attachment of the root provider, and one of a child provider.
+        let (trigger, index) = (attachment(&tables, "trigger"), attachment(&rows, "index"));
+        let segment = |provider: &TargetStateProvider<TestProfile>| {
+            *provider.target_state_path().as_slice().last().unwrap()
+        };
+        let (tables_segment, trigger_segment, index_segment) =
+            (segment(&tables), segment(&trigger), segment(&index));
+        assert_eq!(handlers_alive(&counter), 4);
+        drop((tables, registry));
+
+        assert_eq!(rows.depth(), 1);
+        assert_eq!(
+            rows.stable_key_chain(),
+            vec![symbol("tables"), StableKey::Str(Arc::from("t1"))]
+        );
+        assert_eq!(trigger.depth(), 1);
+        assert_eq!(
+            trigger.stable_key_chain(),
+            vec![symbol("tables"), symbol("trigger")]
+        );
+        assert_eq!(index.depth(), 2);
+        assert_eq!(index.stable_key(), &symbol("index"));
+        assert_eq!(
+            index.stable_key_chain(),
+            vec![
+                symbol("tables"),
+                StableKey::Str(Arc::from("t1")),
+                symbol("index")
+            ]
+        );
+
+        let segment_names = |provider: &TargetStateProvider<TestProfile>| {
+            let mut names = HashMap::new();
+            provider.collect_provider_only_segment_names(&mut names);
+            names
+        };
+        // Backed by a declared target state: nothing, for it or above it.
+        assert_eq!(segment_names(&rows), HashMap::new());
+        // Up to the root provider.
+        assert_eq!(
+            segment_names(&trigger),
+            HashMap::from([
+                (trigger_segment, symbol("trigger")),
+                (tables_segment, symbol("tables")),
+            ])
+        );
+        // Up to `rows`, which is backed by a declared target state.
+        assert_eq!(
+            segment_names(&index),
+            HashMap::from([(index_segment, symbol("index"))])
+        );
+    }
+
     /// `drop_app` reverts the target states of a root provider that a run
     /// registered at run time (in its build state, not in the environment's
     /// registry): the handler sees a deletion for each of them, and its sink
@@ -3843,6 +4274,7 @@ mod tests {
                             reject: false,
                             change_only: true,
                             plans_deletes: false,
+                            attachment_types: &[],
                         },
                     )?;
                     for key in [0, 1] {
@@ -3914,6 +4346,7 @@ mod tests {
                             reject: false,
                             change_only: true,
                             plans_deletes: false,
+                            attachment_types: &[],
                         },
                     )?;
                     for key in keys {
@@ -4083,6 +4516,7 @@ mod tests {
                     reject,
                     change_only: false,
                     plans_deletes: false,
+                    attachment_types: &[],
                 },
             )
             .unwrap();
@@ -4442,6 +4876,7 @@ mod tests {
                         sink,
                         reject: false,
                         plans_deletes: true,
+                        attachment_types: &[],
                         change_only: false,
                     },
                 )?);
@@ -4553,6 +4988,7 @@ mod tests {
                             reject: false,
                             change_only: false,
                             plans_deletes: true,
+                            attachment_types: &[],
                         },
                     )?;
                     declare_target_state(

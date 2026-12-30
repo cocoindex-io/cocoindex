@@ -33,15 +33,19 @@ async def test_non_live_global_cancel_terminates_update() -> None:
     """
     from cocoindex._internal import core as _core
 
+    # `_blocking_main` runs on the environment's loop, on another thread. An
+    # asyncio.Event is not thread-safe: set there, it never wakes this loop,
+    # and a wait would end only at its timeout. Set the events on this loop.
+    loop = asyncio.get_running_loop()
     started = asyncio.Event()
     cancelled_in_python = asyncio.Event()
 
     async def _blocking_main() -> None:
-        started.set()
+        loop.call_soon_threadsafe(started.set)
         try:
             await asyncio.Event().wait()  # block forever
         except asyncio.CancelledError:
-            cancelled_in_python.set()
+            loop.call_soon_threadsafe(cancelled_in_python.set)
             raise
 
     _core.reset_global_cancellation()
@@ -54,7 +58,9 @@ async def test_non_live_global_cancel_terminates_update() -> None:
     handle = app.update()
     result_task = asyncio.create_task(handle.result())
     try:
-        await asyncio.wait_for(started.wait(), timeout=5.0)
+        # Covers building the app (its state-store setup runs on this
+        # thread) and starting the update, which a loaded runner can stretch.
+        await asyncio.wait_for(started.wait(), timeout=20.0)
 
         _core.cancel_all()  # simulates SIGINT handler in cli.py
 
@@ -85,15 +91,19 @@ async def test_app_drop_interrupts_in_flight_update() -> None:
     """
     from cocoindex._internal import core as _core
 
+    # `_blocking_main` runs on the environment's loop, on another thread. An
+    # asyncio.Event is not thread-safe: set there, it never wakes this loop,
+    # and a wait would end only at its timeout. Set the events on this loop.
+    loop = asyncio.get_running_loop()
     started = asyncio.Event()
     cancelled_in_python = asyncio.Event()
 
     async def _blocking_main() -> None:
-        started.set()
+        loop.call_soon_threadsafe(started.set)
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            cancelled_in_python.set()
+            loop.call_soon_threadsafe(cancelled_in_python.set)
             raise
 
     _core.reset_global_cancellation()
@@ -104,7 +114,9 @@ async def test_app_drop_interrupts_in_flight_update() -> None:
     handle = app.update()
     result_task = asyncio.create_task(handle.result())
     try:
-        await asyncio.wait_for(started.wait(), timeout=5.0)
+        # Covers building the app (its state-store setup runs on this
+        # thread) and starting the update, which a loaded runner can stretch.
+        await asyncio.wait_for(started.wait(), timeout=20.0)
 
         # drop_app cancels the app token, which interrupts the running update.
         # Run drop concurrently — it should complete after the update terminates.

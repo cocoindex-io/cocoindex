@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use cocoindex_utils::fingerprint::Fingerprint;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::signature::{SignatureEncoding, Signer};
@@ -506,7 +506,7 @@ fn make_jwt(
     let claims_b64 = URL_SAFE_NO_PAD.encode(to_vec(&claims)?);
     let signing_input = format!("{header_b64}.{claims_b64}");
 
-    let key = RsaPrivateKey::from_pkcs8_pem(private_key_pem)
+    let key = PrivateKey::from_pkcs8_pem(private_key_pem)
         .map_err(|e| Error::engine(format!("parse service-account private key: {e}")))?;
     let signing_key = SigningKey::<Sha256>::new(key);
     let signature = signing_key
@@ -701,6 +701,10 @@ impl GoogleDriveClient {
                     "fields",
                     "nextPageToken, files(id, name, mimeType, size, modifiedTime, md5Checksum)",
                 ),
+                // Without these, Drive lists no children of a folder that
+                // lives in a shared drive.
+                ("includeItemsFromAllDrives", "true"),
+                ("supportsAllDrives", "true"),
             ]);
             if let Some(t) = &page_token {
                 req = req.query(&[("pageToken", t.as_str())]);
@@ -738,7 +742,7 @@ impl GoogleDriveClient {
                 .inner
                 .http
                 .get(format!("{}/files/{}", self.inner.base_url, file.file_id))
-                .query(&[("alt", "media")]),
+                .query(&[("alt", "media"), ("supportsAllDrives", "true")]),
         };
         let resp = send_with_retry(req.bearer_auth(&token), "drive download").await?;
         let bytes = resp

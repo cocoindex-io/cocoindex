@@ -23,9 +23,9 @@ Build an app that converts PDF files to Markdown and saves them to a local direc
 You declare the transformation logic with native Python without worrying about changes.
 
 Think:
-**target_state = transformation(source_state)**
+**Target = F(Source)**
 
-When your source data is updated, or your processing logic is changed (for example, switching parsers or tweaking conversion settings), CocoIndex reprocesses affected files and updates their Markdown output.
+When a PDF changes, or when you change the code of the transformation, CocoIndex converts the affected files again and updates their Markdown output.
 
 ## Setup
 

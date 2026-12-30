@@ -254,21 +254,25 @@ class _Google:
             f"appProperties has {{ key='{_TAG_PROPERTY}' and value='{tag}' }} "
             "and trashed = false"
         )
-        response = _execute(
-            self._drive.files().list(
-                q=query,
-                spaces="drive",
-                fields="files(id, createdTime, appProperties)",
-                pageSize=100,
+        files = []
+        page_token = None
+        while True:
+            response = _execute(
+                self._drive.files().list(
+                    q=query,
+                    spaces="drive",
+                    fields="nextPageToken, files(id, createdTime, appProperties)",
+                    pageSize=100,
+                    pageToken=page_token,
+                )
             )
-        )
-        files = sorted(
-            response.get("files", []),
-            key=lambda f: (str(f.get("createdTime", "")), str(f["id"])),
-        )
+            files.extend(response.get("files", []))
+            page_token = response.get("nextPageToken")
+            if not page_token:
+                break
         if not files:
             return None
-        newest = files[-1]
+        newest = max(files, key=lambda f: (str(f.get("createdTime", "")), str(f["id"])))
         properties = newest.get("appProperties") or {}
         declared = properties.get(_DECLARED_PROPERTY)
         return Found(

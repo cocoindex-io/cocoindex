@@ -348,9 +348,7 @@ impl PyApp {
                     let actions = preview_collector
                         .map(|c| std::mem::take(&mut *c.lock().unwrap()))
                         .unwrap_or_default();
-                    Python::attach(|py| {
-                        Ok(preview_actions_to_list(py, &actions)?.unbind().into_any())
-                    })
+                    py_attach(|py| Ok(preview_actions_to_list(py, &actions)?.unbind().into_any()))
                 } else if report_to_stdout {
                     let ret: PyStoredValue = rust_show_progress(
                         handle,
@@ -358,10 +356,10 @@ impl PyApp {
                     )
                     .await
                     .into_py_result()?;
-                    Python::attach(|py| Ok(Py::new(py, ret)?.into_any()))
+                    py_attach(|py| Ok(Py::new(py, ret)?.into_any()))
                 } else {
                     let ret: PyStoredValue = handle.result().await.into_py_result()?;
-                    Python::attach(|py| Ok(Py::new(py, ret)?.into_any()))
+                    py_attach(|py| Ok(Py::new(py, ret)?.into_any()))
                 }
             },
             // Stop the app's operations: this update, and the live components

@@ -227,6 +227,17 @@
   fill: color-mix(in oklab, var(--pink) 10%, var(--cream));
 }
 
+/* ─── Dimmed: work that this run did not repeat ───────────────
+   Opt-in (`dimReused` on ComponentWithChunks). Direct children only, so
+   the status badge on the same group keeps its full strength. */
+.dg-dim>.dg-box,
+.dg-dim>foreignObject,
+.dg-dim>.dg-memo,
+.dg-dim>.dg-flow,
+.dg-connector.dg-dim {
+  opacity: 0.5;
+}
+
 /* ─── Flow arrows ─────────────────────────────────────────── */
 
 .dg-flow {

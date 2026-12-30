@@ -1,0 +1,98 @@
+---
+// The site search panel — one script, served from another origin, that
+// adds a search dialog to the page. This component loads it and opens
+// it from the search buttons.
+//
+// Search.astro renders the button and this component when a build has
+// the panel script's address (`../lib/search-mode.ts`). The page keeps
+// the button, its label and the mobile drawer; the panel owns the
+// dialog, and `/` and Cmd+K from the moment it is mounted.
+export interface Props {
+  /** The address of the panel's script. */
+  script: string;
+}
+
+const { script } = Astro.props;
+---
+
+<!--
+  Two scripts, as in SearchDocSearch.astro: the inline one carries the
+  address into the page, and the plain one goes through Vite and is
+  registered once, however many search buttons the page has.
+-->
+<script is:inline define:vars={{ script }}>
+  window.__COCOINDEX_SEARCH_PANEL__ = script;
+</script>
+
+<script>
+  import { panelLoader } from '../scripts/search-panel';
+  import type { LoadState, PanelModule } from '../scripts/search-panel';
+
+  declare global {
+    interface Window {
+      __COCOINDEX_SEARCH_PANEL__?: string;
+      __docsSearchPanelInit?: boolean;
+    }
+  }
+
+  const script = window.__COCOINDEX_SEARCH_PANEL__;
+  if (script && !window.__docsSearchPanelInit) {
+    window.__docsSearchPanelInit = true;
+
+    const status = document.createElement('span');
+    status.className = 'sr-only';
+    status.setAttribute('role', 'status');
+    document.body.appendChild(status);
+
+    // The button says whether there is a search to open. It stays a
+    // button when there is none: a click loads the script again.
+    const show = (state: LoadState, cause?: unknown) => {
+      const ready = state === 'ready';
+      if (!ready) console.error('[CocoIndex docs] The search panel failed to load:', cause);
+      document.querySelectorAll<HTMLElement>('[data-search-btn]').forEach((button) => {
+        const label = button.querySelector('.lbl');
+        if (label) label.textContent = ready ? 'Search docs' : 'Search unavailable';
+        const keys = button.querySelector<HTMLElement>('.kbd');
+        if (keys) keys.style.display = ready ? '' : 'none';
+      });
+    };
+
+    const loader = panelLoader({
+      script,
+      // The address is known only in the browser, so Vite leaves the
+      // import as it is.
+      load: (address) => import(/* @vite-ignore */ address) as Promise<PanelModule>,
+      onState: show,
+    });
+
+    // Delegated click — covers buttons added by re-rendered layouts.
+    document.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      const btn = target?.closest?.<HTMLElement>('[data-search-btn]');
+      if (!btn) return;
+      // Close the navigation dialog before opening the search dialog.
+      // Focus then returns to the button that opened the navigation.
+      const sheet = btn.closest('.mobile-sheet');
+      const returnTo = sheet ? document.querySelector<HTMLElement>('#menuBtn') : btn;
+      sheet?.querySelector<HTMLButtonElement>('.mobile-close')?.click();
+      status.textContent = '';
+      void loader.get().then((panel) => {
+        if (panel) panel.open(returnTo ?? undefined);
+        else {
+          status.textContent = 'Search could not load. Try again.';
+          returnTo?.focus({ preventScroll: true });
+        }
+      });
+    });
+
+    // Load on idle: the first click then opens at once, and the
+    // panel's own shortcuts (Cmd+K, /) work without one.
+    const pre = () => { void loader.get(); };
+    if ('requestIdleCallback' in window) {
+      (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => void })
+        .requestIdleCallback(pre, { timeout: 1500 });
+    } else {
+      setTimeout(pre, 600);
+    }
+  }
+</script>

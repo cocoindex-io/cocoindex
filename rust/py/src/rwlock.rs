@@ -3,6 +3,7 @@
 //! Uses `tokio::sync::RwLock` which provides a fair (FIFO) lock.
 
 use cocoindex_core::engine::runtime::get_runtime;
+use cocoindex_py_utils::py_attach;
 use pyo3::prelude::*;
 use std::sync::Arc;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
@@ -76,7 +77,7 @@ impl RWLockReadGuard {
         let lock = slf.borrow(py).lock.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let guard = lock.read_owned().await;
-            Python::attach(|py| {
+            py_attach(|py| {
                 slf.borrow_mut(py).guard = Some(guard);
             });
             Ok(slf)
@@ -129,7 +130,7 @@ impl RWLockWriteGuard {
         let lock = slf.borrow(py).lock.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let guard = lock.write_owned().await;
-            Python::attach(|py| {
+            py_attach(|py| {
                 slf.borrow_mut(py).guard = Some(guard);
             });
             Ok(slf)

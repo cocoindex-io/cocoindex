@@ -52,6 +52,9 @@ jobs:
         run: npm --prefix docs ci
       - name: Test the search content scripts
         run: node --test docs/scripts/export-search-content.test.mjs docs/scripts/publish-search-content.test.mjs
+      # Node reads these TypeScript files itself, from 22.18 on.
+      - name: Test the search button's scripts
+        run: node --test docs/src/lib/search-mode.test.ts docs/src/scripts/search-panel.test.ts
       - name: Build docs site
         run: npm --prefix docs run build
       # A change that breaks one of the export's rules (a new kind of .md file,

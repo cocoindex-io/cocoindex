@@ -17,6 +17,10 @@
 //! Build note: `qdrant-client` compiles protobufs, so a `protoc` binary is
 //! required to build (set `PROTOC` or put it on `PATH`). `fastembed` downloads
 //! the CLIP ONNX models on first run.
+//!
+//! Parallels the Python example:
+//!   - source            : `walk_dir(..).live()` + `ctx.mount_each_live` (cf. `localfs.walk_dir(live=True)` + `coco.mount_each`)
+//!   - per-image compute : `#[cocoindex::function(memo)]` declaring its point (cf. `@coco.fn(memo=True)`)
 
 use std::path::PathBuf;
 
@@ -49,26 +53,23 @@ cocoindex::context_key!(
     detect_change
 );
 
-/// A computed point: stable id + image vector + source filename.
-#[derive(Clone, Serialize, Deserialize)]
-struct PointData {
-    id: u64,
-    vector: Vec<f32>,
-    filename: String,
-}
-
-#[cocoindex::function]
-async fn process_image(ctx: &Ctx, file: FileEntry) -> Result<PointData> {
+/// Embed one image and declare its point (cf. Python `process_file`).
+/// Memoized on the file: an unchanged image keeps its point without re-embedding.
+/// The collection target is one per app, so it is not part of the memo key.
+#[cocoindex::function(memo, memo_key(target = skip))]
+async fn process_image(
+    ctx: &Ctx,
+    file: &FileEntry,
+    target: &qdrant::CollectionTarget,
+) -> Result<()> {
     let filename = file.key();
-    let bytes = file.content()?;
+    let bytes = file.read().await?;
     let vector = ctx.get_key(&EMBEDDER)?.embed(ctx, bytes).await?;
-    let id_gen = IdGenerator::new();
-    let id = id_gen.next_id(&ctx, &filename).await?;
-    Ok(PointData {
-        id,
-        vector,
-        filename,
-    })
+    let id = IdGenerator::new().next_id(ctx, &filename).await?;
+    let serde_json::Value::Object(payload) = json!({ "filename": filename }) else {
+        return Err(Error::engine("point payload is not a JSON object"));
+    };
+    target.declare_point(ctx, id, vector, payload)
 }
 
 async fn app_main(ctx: Ctx, sourcedir: PathBuf) -> Result<()> {
@@ -80,24 +81,18 @@ async fn app_main(ctx: Ctx, sourcedir: PathBuf) -> Result<()> {
     )
     .await?;
 
-    let files = walk_items(&sourcedir, IMAGE_GLOBS)?;
-    println!(
-        "indexing {} image(s) from {}",
-        files.len(),
-        sourcedir.display()
-    );
-
-    let points = use_mount_each!(files, |file| process_image(ctx, file)).await?;
-
-    for p in &points {
-        let payload = json!({ "filename": p.filename })
-            .as_object()
-            .unwrap()
-            .clone();
-        target.declare_point(&ctx, p.id, p.vector.clone(), payload)?;
-    }
-    println!("indexed {} image(s) total", points.len());
-    Ok(())
+    // The source supports live watch (cf. Python `localfs.walk_dir(live=True)`).
+    let files = walk_dir(sourcedir)
+        .recursive(true)
+        .path_matcher(PatternFilePathMatcher::include(IMAGE_GLOBS)?)
+        .live();
+    // One processing component per image: its point syncs and cleans up with
+    // the image (cf. Python `coco.mount_each(process_file, files.items(), target)`).
+    ctx.mount_each_live(&"process_image", files, move |ctx, file: FileEntry| {
+        let target = target.clone();
+        async move { process_image(&ctx, &file, &target).await }
+    })
+    .await
 }
 
 async fn query_once(
@@ -105,7 +100,10 @@ async fn query_once(
     text_embedder: &SentenceTransformerEmbedder,
     query: &str,
 ) -> Result<()> {
-    let query_vec = text_embedder.embed_batch(vec![query.to_string()]).await?.remove(0);
+    let query_vec = text_embedder
+        .embed_batch(vec![query.to_string()])
+        .await?
+        .remove(0);
     let hits = qdrant::vector_search(conn, COLLECTION, query_vec, TOP_K).await?;
     for hit in hits {
         let filename = hit

@@ -422,6 +422,7 @@ class FakeGoogle:
     after_read: Callable[[FakeDoc], None] | None = None
     disabled_api: str | None = None  # "docs" refuses every Docs call as not enabled
     grant_scope: str = ""
+    empty_first_drive_page: bool = False
 
     def issue(self) -> str:
         self.issued += 1
@@ -529,6 +530,10 @@ class FakeGoogle:
             self.docs[doc_id] = FakeDoc(doc_id)
             return 200, {"id": doc_id}
         if path == "/drive/v3/files" and method == "GET":
+            if self.empty_first_drive_page:
+                if "pageToken" not in query:
+                    return 200, {"files": [], "nextPageToken": "second-page"}
+                assert query["pageToken"] == "second-page"
             q = query["q"]
             key, value = (
                 q.split("key='")[1].split("'")[0],
@@ -1259,6 +1264,24 @@ def test_the_markdown_subset() -> None:
     )
 
 
+def test_new_sections_before_between_and_after_existing_sections() -> None:
+    doc = FakeDoc("insert_sections")
+
+    def write(markdown: str) -> None:
+        state = _docs.read_document(doc.to_json())
+        for request in _docs.plan_write(state, _blocks(markdown), None).requests:
+            doc.apply(request)
+
+    write("## B\n\n## E\n")
+    on_b, on_e = doc.comment("B"), doc.comment("E")
+    updated = "## A\n\n## B\n\n## C\n\n## D\n\n## E\n\n## F\n"
+    write(updated)
+    assert [text for _, _, text in doc.lines()] == list("ABCDEF")
+    assert doc.comment_survives(on_b) and doc.comment_survives(on_e)
+    state = _docs.read_document(doc.to_json())
+    assert _docs.plan_write(state, _blocks(updated), None).requests == []
+
+
 def test_paragraphs_added_in_and_after_a_section_touch_no_other_range(
     setup: Setup,
 ) -> None:
@@ -1647,12 +1670,19 @@ def test_a_read_reruns_its_reader_on_a_persons_edit_only(setup: Setup) -> None:
     assert len(_watch_runs) - before == 1 and _watch_runs[-1] is None
 
 
-def test_the_doc_is_the_same_for_a_run_with_a_new_state(setup: Setup) -> None:
+@pytest.mark.parametrize("empty_first_drive_page", [False, True])
+def test_the_doc_is_the_same_for_a_run_with_a_new_state(
+    setup: Setup, empty_first_drive_page: bool
+) -> None:
     """The doc's tag comes from the declaration, so a fresh state store (another
     machine, a deleted database) finds the doc rather than creating a copy."""
-    setup.run(setup.app("first_state"), BRIEF)
+    suffix = "paginated" if empty_first_drive_page else "single_page"
+    setup.run(setup.app(f"first_state_{suffix}"), BRIEF)
     (doc_id,) = setup.google.files
-    setup.run(setup.app("second_state"), BRIEF.replace("Ship the", "Ship the new"))
+    setup.google.empty_first_drive_page = empty_first_drive_page
+    setup.run(
+        setup.app(f"second_state_{suffix}"), BRIEF.replace("Ship the", "Ship the new")
+    )
     assert list(setup.google.files) == [doc_id]
     assert "Ship the new connector in 1.3." in [
         t for _, _, t in setup.google.only_doc().lines()

@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "pyo3::Python::attach", reason = "use `cocoindex_py_utils::py_attach`, which keeps a runtime thread's Python thread state between attaches" },
+]

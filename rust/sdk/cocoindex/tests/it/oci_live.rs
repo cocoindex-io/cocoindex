@@ -30,7 +30,7 @@ use cocoindex::resources::file::PatternFilePathMatcher;
 use cocoindex::{
     App, Error, LiveMapView, LiveStream, LiveStreamSubscriber, Result, UpdateOptions, async_trait,
 };
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use serde_json::json;
 use tokio::sync::watch;
@@ -72,8 +72,7 @@ impl LiveStream<Vec<u8>> for EventStream {
 /// URL points at the mock server (the signed `host` header is irrelevant to the
 /// mock).
 fn client_for(server_uri: &str, key_path: &std::path::Path) -> OciClient {
-    let mut rng = rand::thread_rng();
-    let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let key = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
     let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
     std::fs::write(key_path, pem.as_bytes()).unwrap();
     let config = OciConfig {
@@ -668,16 +667,16 @@ async fn oci_file_exists_heads_once_and_caches_the_verdict() -> Result<()> {
 /// pass-phrase, and a wrong pass-phrase is a clear error.
 #[tokio::test]
 async fn pass_phrase_protected_key_is_decrypted() -> Result<()> {
-    use rsa::pkcs8::PrivateKeyInfo;
+    use rsa::pkcs8::PrivateKeyInfoRef;
     use rsa::pkcs8::pkcs5::pbes2;
-    let mut rng = rand::thread_rng();
-    let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let key = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
     // PBKDF2 with few iterations keeps the test's decryptions fast; the key
     // format is the same encrypted PKCS#8 PEM block OCI's CLI writes
     // (with scrypt), which the connector decrypts the same way.
     let der = key.to_pkcs8_der().unwrap();
-    let params = pbes2::Parameters::pbkdf2_sha256_aes256cbc(1_000, &[7u8; 16], &[9u8; 16]).unwrap();
-    let pem = PrivateKeyInfo::try_from(der.as_bytes())
+    let params =
+        pbes2::Parameters::generate_pbkdf2_sha256_aes256cbc(1_000, &[7u8; 16], [9u8; 16]).unwrap();
+    let pem = PrivateKeyInfoRef::try_from(der.as_bytes())
         .unwrap()
         .encrypt_with_params(params, "hunter2")
         .unwrap()
@@ -747,8 +746,7 @@ fn key_id_of(request: &Request) -> String {
 /// Stand in for the instance metadata service and the federation endpoint;
 /// the token it issues expires `token_ttl_secs` from now.
 async fn mock_instance_identity(server: &MockServer, token_ttl_secs: i64) {
-    let mut rng = rand::thread_rng();
-    let leaf_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let leaf_key = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
     let leaf_key_pem = leaf_key.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
     Mock::given(method("GET"))
         .and(path("/opc/v2/instance/"))

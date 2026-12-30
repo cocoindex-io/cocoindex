@@ -28,7 +28,7 @@ This example uses structured LLM outputs to analyze code and generate documentat
 You declare the transformation logic with native Python without worrying about changes.
 
 Think:
-**target_state = transformation(source_state)**
+**Target = F(Source)**
 
 When your source data is updated, or your processing logic is changed (for example, switching to a different model, updating your LLM extraction logic), CocoIndex reprocesses affected files and updates their wiki pages.
 

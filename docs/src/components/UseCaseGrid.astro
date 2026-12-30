@@ -1,0 +1,14 @@
+---
+// A grid of use-case cards. Each child is a <UseCase>; the cards wrap to as
+// many columns as the page column holds.
+---
+<div class="uc-grid"><slot /></div>
+
+<style>
+  .uc-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 16px;
+    margin: 24px 0;
+  }
+</style>

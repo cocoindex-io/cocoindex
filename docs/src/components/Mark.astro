@@ -1,0 +1,25 @@
+---
+// Colors a ✓ or ✗ in a comparison table: `<Mark good>✓</Mark>` is green,
+// `<Mark bad>✗</Mark>` is pink. The glyph is typed in the page, not drawn
+// here, so that the Markdown twin of the page keeps it. A cell that starts
+// with a mark hangs its text: a wrapped line starts under the text, not under
+// the mark.
+interface Props {
+  good?: boolean;
+  bad?: boolean;
+}
+const { good = false, bad = false } = Astro.props;
+---
+<span class:list={['mark', { 'mark--good': good, 'mark--bad': bad }]}><slot /></span>
+
+<style>
+  .mark { display: inline-block; width: 1.25em; font-weight: 600; text-indent: 0; }
+  /* 14px is the cell's own left padding (site.css). The mark and the space
+     after it take 1.5em. */
+  :global(.prose td:has(> .mark:first-child)) {
+    padding-left: calc(14px + 1.5em);
+    text-indent: -1.5em;
+  }
+  .mark--good { color: var(--palm); }
+  .mark--bad { color: var(--pink); }
+</style>

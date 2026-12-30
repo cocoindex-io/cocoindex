@@ -1079,9 +1079,32 @@ async def test_oci_read_helper_full_and_partial(
 ) -> None:
     _stage_basic_bucket(oci_client)
 
+    head_calls_before = len(oci_client.head_object_calls)
     assert await read(oci_client, "ns", "bucket", "file1.txt") == b"hello"
     assert await read(oci_client, "ns", "bucket", "file1.txt", size=2) == b"he"
     assert await read(oci_client, "ns", "bucket", "file1.txt", size=0) == b""
+    assert len(oci_client.head_object_calls) == head_calls_before
+
+
+@pytest.mark.asyncio
+async def test_oci_read_helper_empty_object(
+    oci_client: MockObjectStorageClient,
+) -> None:
+    oci_client.put("empty.bin", b"")
+
+    head_calls_before = len(oci_client.head_object_calls)
+    assert await read(oci_client, "ns", "bucket", "empty.bin", size=2) == b""
+    assert await read(oci_client, "ns", "bucket", "empty.bin") == b""
+    assert len(oci_client.head_object_calls) == head_calls_before
+
+
+@pytest.mark.asyncio
+async def test_oci_read_helper_missing_object_raises(
+    oci_client: MockObjectStorageClient,
+) -> None:
+    with pytest.raises(_MockServiceError) as exc_info:
+        await read(oci_client, "ns", "bucket", "missing.bin", size=2)
+    assert exc_info.value.status == 404
 
 
 # ===========================================================================

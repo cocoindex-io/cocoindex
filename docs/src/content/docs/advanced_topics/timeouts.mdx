@@ -120,6 +120,7 @@ A timeout follows work the caller is directly waiting for. It does not follow ba
 | --- | --- |
 | `with coco.timeout(...): app.update()` | The root processor inherits the timeout (see [Time-boxing a whole update](#time-boxing-a-whole-update-programmatic-callers)). |
 | Direct `@coco.fn` call | Inherits the current timeout. |
+| Body of a function with `runner=` and no batching | Inherits the caller's timeout, as a direct `@coco.fn` call does: the body serves that one call. In [subprocess mode](../programming_guide/function#runner), the subprocess sees no timeout. |
 | `await coco.use_mount(child, ...)` | The child inherits the timeout because the parent needs the child's result. |
 | `await coco.mount(child, ...)` / `await coco.mount_each(...)` | The child does not inherit the parent's timeout. The caller's own waiting remains subject to the caller's timeout. |
 | `await coco.map(fn, items)` | Item tasks inherit the timeout. Already-started items are allowed to finish. |

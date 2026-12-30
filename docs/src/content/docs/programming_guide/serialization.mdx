@@ -129,6 +129,16 @@ class Settings(NamedTuple):
     config: ConfigValue | StringValue  # works — variants are distinguished by tag
 ```
 
+## Changing a return type
+
+A stored return value is read back into the function's current return annotation. [Stable type IDs](../advanced_topics/memoization_keys#use-stable-type-ids-across-refactors) (`__coco_memo_type_id__`, `coco.prev_type_id()`) apply only to memo keys and do nothing for a stored return value.
+
+- **Renaming or moving the class**: a rename that changes the function's own source, such as its return annotation, invalidates the memo, and the function runs again. The stored value is read only when that source stays the same: the function has an explicit [`version`](./function#version), the class is a field of another returned type, or the class moved to another module and kept its name. What happens then depends on how the type is stored:
+  - A dataclass, NamedTuple or Pydantic model is stored without its class name, so the stored value can still be read into the renamed or moved class.
+  - A `msgspec.Struct` with `tag=True` is stored with its class name as the tag. After a rename, the stored value can't be read unless the class keeps the old tag (`tag="OldName"`).
+  - A type registered with `@coco.serialize_by_pickle` is stored with its module and class name, so a value stored under the old module or name can't be read.
+- **Renaming or retyping a field**: if this leaves the function's own source unchanged, it does not invalidate the memo, and the stored value is read into the new shape. A value that no longer fits fails to deserialize, for example after a required field is renamed. A value that still fits is read without an error and can be wrong: a renamed field that has a default gets the default, not the stored value. Bump the function's [`version`](./function#version) in the same change.
+
 ## Troubleshooting
 
 ### `DeserializationError: Cannot build msgspec Decoder`
@@ -142,7 +152,7 @@ This typically means an unsupported union type. The error message includes a hin
 The type annotation doesn't match the serialized data. Common causes:
 
 - **Missing return type annotation** on a memoized function — add `-> YourType` to the function signature.
-- **Changed type structure** between runs — if you renamed or restructured a dataclass, the cached data won't match. Rebuild the cache by running [`app.update(full_reprocess=True)`](./app#updating-an-app) or [`cocoindex update --full-reprocess`](../cli).
+- **Changed type structure** between runs — if you renamed or retyped a field of a dataclass, the cached data may not match. Bump the function's [`version`](./function#version), or rebuild the whole cache by running [`app.update(full_reprocess=True)`](./app#updating-an-app) or [`cocoindex update --full-reprocess`](../cli).
 - **Forward reference not resolved** — if your type annotation uses a string forward reference, ensure the type is defined before the function is first called.
 
 ### `UnpicklingError: Forbidden global during unpickling`

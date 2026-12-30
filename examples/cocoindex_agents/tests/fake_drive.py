@@ -92,7 +92,9 @@ class FakeDrive:
         }
         if entry.mime_type not in (FOLDER, DOC, SHEET):
             record["size"] = str(len(entry.content))
-            record["md5Checksum"] = hashlib.md5(entry.content).hexdigest()
+            record["md5Checksum"] = hashlib.md5(
+                entry.content, usedforsecurity=False
+            ).hexdigest()
         return record
 
 

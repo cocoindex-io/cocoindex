@@ -322,7 +322,7 @@ An App is the top-level runner and entry point. A **processing component** is th
 
 - Your app's main function runs as the **root processing component** at the root path.
 - <Lang only="python">Each call to `mount()` or `use_mount()` declares a **child processing component** at a child path. Sugar APIs like `mount_each()` and `mount_target()` also create child components.</Lang><Lang only="rust">Each `mount!` or `use_mount!` (or `ctx.mount`, `ctx.scope`) declares a **child processing component** at a child path. `mount_each!` and the connectors' `mount_*_target` functions also create child components.</Lang>
-- Each processing component declares a set of target states, and CocoIndex syncs them as a unit when that component finishes — all writes happen after processing completes, and each target backend applies its batch atomically when supported.
+- Each processing component declares a set of target states, and CocoIndex syncs them as a unit when that component finishes — all writes happen after processing completes, and whether a backend applies that batch atomically depends on the connector ([SQLite](../connectors/sqlite) does, [Postgres](../connectors/postgres#rows-child-states) does not).
 
 This is why <Lang only="python">`app.update()`</Lang><Lang only="rust">an update</Lang> does not "run everything from scratch": CocoIndex uses the component path tree to decide what can be reused and what must re-run.
 

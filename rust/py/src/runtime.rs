@@ -8,9 +8,12 @@ use std::{
 use crate::prelude::*;
 
 use cocoindex_core::engine::runtime::{
-    cancel_all, get_runtime, reset_global_cancellation, shutdown_runtime,
+    ThreadHooks, cancel_all, get_runtime, reset_global_cancellation, set_thread_hooks,
+    shutdown_runtime,
 };
-use cocoindex_py_utils::{cerror_to_pyerr, from_py_future};
+use cocoindex_py_utils::{
+    cerror_to_pyerr, from_py_future, on_runtime_thread_start, on_runtime_thread_stop,
+};
 use futures::FutureExt;
 use pyo3::{call::PyCallArgs, exceptions::PyException};
 use pyo3_async_runtimes::TaskLocals;
@@ -64,6 +67,12 @@ pub fn init_runtime(
     validate_data_deps_fn: Py<PyAny>,
 ) -> PyResult<()> {
     let target_state_codec = crate::target_state_codec::TargetStateCodec::new(&target_state_codec)?;
+    // Before the first `get_runtime()`, which builds the runtime with them.
+    set_thread_hooks(ThreadHooks {
+        on_start: on_runtime_thread_start,
+        on_stop: on_runtime_thread_stop,
+    })
+    .into_py_result()?;
     if pyo3_async_runtimes::tokio::init_with_runtime(get_runtime()).is_err() {
         return Err(PyException::new_err(
             "Failed to initialize Tokio runtime: already initialized",
@@ -87,7 +96,8 @@ pub fn init_runtime(
 /// hold a Python awaitable (a `process_live` still running, for one), and
 /// dropping one takes the GIL to cancel its Python task: with the GIL held
 /// here, those drops wait out the shutdown timeout and keep their worker
-/// threads running past it.
+/// threads running past it. A stopping runtime thread takes the GIL too, to
+/// destroy the Python thread state it kept (`on_runtime_thread_stop`).
 #[pyfunction]
 pub fn shutdown_tokio_runtime(py: Python<'_>) {
     py.detach(shutdown_runtime);
@@ -220,7 +230,7 @@ impl PyCallback {
                 let sync_fn = sync_fn.clone();
                 let result_fut = AbortOnDropHandle::new(
                     get_runtime()
-                        .spawn_blocking(move || Python::attach(|py| sync_fn.call(py, args, None))),
+                        .spawn_blocking(move || py_attach(|py| sync_fn.call(py, args, None))),
                 );
                 async move {
                     result_fut.await.map_err(|err| {
@@ -229,7 +239,7 @@ impl PyCallback {
                 }
                 .boxed()
             }
-            PyCallback::Async(async_fn) => Python::attach(|py| {
+            PyCallback::Async(async_fn) => py_attach(|py| {
                 let result_coro = async_fn.call(py, args, None)?;
                 from_py_future(py, &host_runtime_ctx.0, result_coro.into_bound(py))
             })?
@@ -269,7 +279,7 @@ pub fn build_on_error(
         let cb = cb.clone();
         let host_runtime_ctx = host_runtime_ctx.clone();
         Box::pin(async move {
-            let exc = Python::attach(|py| cerror_to_pyerr(err).into_value(py));
+            let exc = py_attach(|py| cerror_to_pyerr(err).into_value(py));
             let fut = match cb.call(&host_runtime_ctx, (exc,)) {
                 Ok(fut) => fut,
                 Err(e) => {

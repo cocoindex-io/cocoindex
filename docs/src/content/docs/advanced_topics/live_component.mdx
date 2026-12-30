@@ -33,7 +33,7 @@ A live component is a type that implements the `LiveComponent` trait, with two m
 
 </Lang>
 
-{/* Rust: rust/sdk/cocoindex/src/live_component.rs (LiveComponent trait), rust/sdk/cocoindex/tests/it/live_map.rs (Producer) */}
+{/* Rust: rust/sdk/cocoindex/src/live_component.rs (LiveComponent trait), rust/sdk/cocoindex/tests/live_map.rs (Producer) */}
 <LangTabs>
 <Fragment slot="python">
 
@@ -198,7 +198,7 @@ You **don't** need `report_exception` around `update_full` / `update` / `delete`
 
 A component that watches a local folder and processes each file:
 
-{/* Rust: rust/sdk/cocoindex/tests/it/live_component.rs (DirectDelete), rust/sdk/cocoindex/tests/it/live_map.rs (Producer) */}
+{/* Rust: rust/sdk/cocoindex/tests/it/live_component.rs (DirectDelete), rust/sdk/cocoindex/tests/live_map.rs (Producer) */}
 <LangTabs>
 <Fragment slot="python">
 
@@ -299,6 +299,8 @@ async def app_main(folder: pathlib.Path, outdir: pathlib.Path) -> None:
     await coco.mount(FolderWatcher, folder, target)
 ```
 
+In live mode the component keeps running in the background until it is deleted (its parent no longer mounts it, or its key is deleted) or the app is dropped; either cancels `process_live()`.
+
 </Fragment>
 <Fragment slot="rust">
 
@@ -309,7 +311,7 @@ app.update(move |ctx| async move {
 .await?;
 ```
 
-`mount_live` returns when the component marks itself ready. In live mode the component keeps running in the background until the app is dropped.
+`mount_live` returns when the component marks itself ready. In live mode the component keeps running in the background until it is deleted (its parent no longer mounts it, or its key is deleted) or the app is dropped; either cancels `process_live`.
 
 </Fragment>
 </LangTabs>
@@ -625,7 +627,7 @@ To add live support to a source connector, make your source return <Lang only="p
 
 <Lang only="python">
 
-- **`LiveMapView` example**: The [`localfs`](../connectors/localfs) connector's `DirWalker` — `walk_dir(..., live=True).items()` returns a `LiveMapView` backed by `watchfiles`.
+- **`LiveMapView` example**: The [`localfs`](../connectors/localfs) connector's `DirWalker` — `walk_dir(..., live=True).items()` returns a `LiveMapView` backed by `watchdog`.
 - **`LiveMapFeed` example**: The [`kafka`](../connectors/kafka) connector — `topic_as_map()` returns a `LiveMapFeed` that consumes messages from a Kafka topic.
 
 </Lang>
@@ -646,7 +648,7 @@ To add live support to a source connector, make your source return <Lang only="p
 
 `LiveMap<K, V>` joins live data-*producing* logic and live data-*consuming* logic inside one session. The producer declares `(key, value)` entries as target states with `declare_entry`; the consumer reads the map as a `LiveMapView` through `ctx.mount_each_live`. An entry exists as long as some component declares it; when its declaring component stops declaring it, the entry is removed, and the consumer's child for it is deleted.
 
-{/* Rust: rust/sdk/cocoindex/tests/it/live_map.rs (Producer, Consumer), rust/sdk/cocoindex/src/resources/live_map.rs */}
+{/* Rust: rust/sdk/cocoindex/tests/live_map.rs (Producer, Consumer), rust/sdk/cocoindex/src/resources/live_map.rs */}
 ```rust
 use cocoindex::prelude::*;
 
@@ -828,7 +830,7 @@ This lets you use the same `LiveComponent` type in both modes without code chang
 
 ### A catch-up update beside a running live update
 
-A catch-up update of an app whose live update is still running leaves the live component running. The catch-up mounts its own instance of the component beside it, so two `process_live()` calls for one component can run at the same time: the live one, and the catch-up one, which ends at `mark_ready()`. Their full passes take turns, and an `update()` or `delete()` from the live one that arrives during the catch-up's full pass runs after that pass commits. If `process_live()` takes an exclusive resource (a lock, a port, a consumer group membership) before `mark_ready()`, the catch-up instance must be able to wait for it or do without it.
+A catch-up update of an app whose live update is still running leaves the live component running. The catch-up mounts its own instance of the component beside it, so two `process_live()` calls for one component can run at the same time: the live one, and the catch-up one, which ends at `mark_ready()`. Their full passes take turns, and an `update()` or `delete()` from the live one that arrives during the catch-up's full pass runs after that pass commits. If `process_live()` takes an exclusive resource (a lock, a port, a consumer group membership) before `mark_ready()`, the catch-up instance must be able to wait for it or do without it. A catch-up update that no longer mounts the component deletes it, and that stops the live one too.
 
 ## Restrictions
 

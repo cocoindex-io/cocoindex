@@ -348,3 +348,48 @@ async fn gdrive_sorts_children_so_paths_are_stable() {
         "sorted by (name, id) within a folder; the shared file keeps the path of the first folder by name"
     );
 }
+
+// Drive lists no children of a folder inside a shared drive, and refuses to
+// serve its files, unless the request opts in with these parameters.
+#[tokio::test]
+async fn gdrive_requests_opt_in_to_shared_drives() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("includeItemsFromAllDrives", "true"))
+        .and(query_param("supportsAllDrives", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "files": [{
+                "id": "txt-1",
+                "name": "shared.txt",
+                "mimeType": "text/plain",
+                "size": "6",
+                "modifiedTime": "2026-01-02T00:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/files/txt-1"))
+        .and(query_param("alt", "media"))
+        .and(query_param("supportsAllDrives", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("shared"))
+        .mount(&server)
+        .await;
+
+    let client = GoogleDriveClient::from_static_token("test-token").with_base_url(server.uri());
+    let files = GoogleDriveSource::new(client.clone(), vec!["root".to_string()])
+        .list_files()
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        client
+            .read_text(&drive_file("txt-1", "shared.txt", "text/plain"))
+            .await
+            .unwrap(),
+        "shared"
+    );
+}
