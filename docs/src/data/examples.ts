@@ -770,6 +770,7 @@ export const EXAMPLE_CATALOG_GROUPS: ExampleCatalogGroup[] = [
     blurb: 'Extract entities and relationships into graph databases that stay in sync.',
     entries: [
       { dir: 'meeting_notes_graph_falkordb', title: 'Meeting Notes → Knowledge Graph · FalkorDB', description: 'Extract structured info from Google Drive meeting notes into a FalkorDB knowledge graph.' },
+      { dir: 'meeting_notes_graph_hydradb', title: 'Meeting Notes → Knowledge Graph · HydraDB', description: 'Extract structured info from Google Drive meeting notes into a HydraDB graph. Embeddings for entity resolution stay in-process; HydraDB stores the nodes and relationships.', run: RUN_MAIN },
       { dir: 'product_recommendation', docs: 'product-recommendation', title: 'Product Recommendation Graph', description: 'LLM-extract what each product is and what pairs with it from product docs, into a Neo4j graph of products and taxonomies that powers recommendations.', run: RUN_MAIN },
     ],
   },

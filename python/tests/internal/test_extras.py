@@ -26,6 +26,7 @@ _CONNECTORS = [
     ("amazon_s3", "aiobotocore", "amazon_s3"),
     ("discord", "httpx", "discord"),
     ("falkordb", "falkordb", "falkordb"),
+    ("hydradb", "neo4j", "hydradb"),
     ("google_drive", "googleapiclient", "google_drive"),
     ("iggy", "apache_iggy", "iggy"),
     ("kafka", "confluent_kafka", "kafka"),

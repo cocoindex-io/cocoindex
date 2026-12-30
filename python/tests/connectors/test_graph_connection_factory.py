@@ -1,5 +1,5 @@
 """Per-event-loop connection caching of the graph connectors' ``ConnectionFactory``
-(neo4j, falkordb, surrealdb), with fake drivers and no server."""
+(neo4j, hydradb, falkordb, surrealdb), with fake drivers and no server."""
 
 from __future__ import annotations
 
@@ -57,6 +57,19 @@ def _neo4j(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Callable[[Any], Any]]:
     return neo4j.ConnectionFactory("bolt://fake"), lambda handle: handle._driver
 
 
+def _hydradb(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Callable[[Any], Any]]:
+    neo4j_driver = pytest.importorskip("neo4j")
+    from cocoindex.connectors import hydradb
+
+    monkeypatch.setattr(
+        neo4j_driver.AsyncGraphDatabase, "driver", staticmethod(_FakeConnection)
+    )
+    return (
+        hydradb.ConnectionFactory("neo4j://fake"),
+        lambda handle: handle._driver,
+    )
+
+
 def _falkordb(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Callable[[Any], Any]]:
     pytest.importorskip("falkordb")
     from cocoindex.connectors import falkordb
@@ -77,7 +90,9 @@ def _surrealdb(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Callable[[Any], An
 
 
 _FACTORIES = pytest.mark.parametrize(
-    "make_factory", [_neo4j, _falkordb, _surrealdb], ids=lambda f: f.__name__[1:]
+    "make_factory",
+    [_neo4j, _hydradb, _falkordb, _surrealdb],
+    ids=lambda f: f.__name__[1:],
 )
 
 

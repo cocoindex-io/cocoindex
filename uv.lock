@@ -855,6 +855,9 @@ google-drive = [
     { name = "httplib2" },
     { name = "httpx" },
 ]
+hydradb = [
+    { name = "neo4j" },
+]
 iggy = [
     { name = "apache-iggy" },
 ]
@@ -1040,6 +1043,7 @@ requires-dist = [
     { name = "litellm", marker = "extra == 'litellm'", specifier = ">=1.81.0,!=1.107.0" },
     { name = "msgspec", specifier = ">=0.19.0" },
     { name = "neo4j", marker = "extra == 'all'", specifier = ">=5.18.0" },
+    { name = "neo4j", marker = "extra == 'hydradb'", specifier = ">=5.18.0" },
     { name = "neo4j", marker = "extra == 'neo4j'", specifier = ">=5.18.0" },
     { name = "numpy", specifier = ">=1.23.2" },
     { name = "oci", marker = "extra == 'all'", specifier = ">=2.0" },
@@ -1071,7 +1075,7 @@ requires-dist = [
     { name = "zvec", marker = "extra == 'all'", specifier = ">=0.5.0" },
     { name = "zvec", marker = "extra == 'zvec'", specifier = ">=0.5.0" },
 ]
-provides-extras = ["all", "amazon-s3", "azure-blob", "bigquery", "colpali", "discord", "doris", "entity-resolution", "entity-resolution-llm", "falkordb", "google-docs", "google-drive", "iggy", "kafka", "lancedb", "litellm", "neo4j", "oci", "postgres", "qdrant", "sentence-transformers", "snowflake", "sqlite", "surrealdb", "turbopuffer", "valkey", "zvec"]
+provides-extras = ["all", "amazon-s3", "azure-blob", "bigquery", "colpali", "discord", "doris", "entity-resolution", "entity-resolution-llm", "falkordb", "google-docs", "google-drive", "hydradb", "iggy", "kafka", "lancedb", "litellm", "neo4j", "oci", "postgres", "qdrant", "sentence-transformers", "snowflake", "sqlite", "surrealdb", "turbopuffer", "valkey", "zvec"]
 
 [package.metadata.requires-dev]
 build-test = [

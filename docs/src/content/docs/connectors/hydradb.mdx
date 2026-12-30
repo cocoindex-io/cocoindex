@@ -1,0 +1,174 @@
+---
+title: "*HydraDB* connector"
+toc_max_heading_level: 4
+languages: [python]
+description: >
+  Write nodes and relationships to HydraDB, a property graph that speaks Bolt
+  and keeps its data in object storage. Same node and relationship target API
+  as Neo4j. No vector indexes.
+---
+
+The `hydradb` connector writes a CocoIndex graph to [HydraDB](https://github.com/hydra-db/hydradb). HydraDB speaks Neo4j Bolt, so the connector uses the `neo4j` driver CocoIndex already ships for its Neo4j target. You declare node and relationship targets the same way; CocoIndex inserts, updates, and deletes them as the sources change.
+
+HydraDB keeps durable state in S3-compatible object storage. It is not Neo4j. The limits are in [What HydraDB does not do](#what-hydradb-does-not-do). There is no Rust connector; the Rust SDK is not launched yet.
+
+```python
+from cocoindex.connectors import hydradb
+```
+
+:::note[Dependencies]
+Install with:
+
+```bash
+pip install "cocoindex[hydradb]"
+```
+
+That installs `neo4j>=5.18.0`. There is no separate HydraDB driver.
+:::
+
+## Connection
+
+`ConnectionFactory` holds a Bolt URI, auth, and the graph id (`database`, default `"default"`). Auth is any non-empty username and the HydraDB token as the password. Use a routed URI: `neo4j://` for plaintext local development, `neo4j+s://` when the server presents a trusted certificate.
+
+The factory opens one driver per event loop, on first use. Call `await factory.close()` from the lifespan after `yield`.
+
+```python
+from collections.abc import AsyncIterator
+
+import cocoindex as coco
+from cocoindex.connectors import hydradb
+
+GRAPH: coco.ContextKey[hydradb.ConnectionFactory] = coco.ContextKey("graph")
+
+@coco.lifespan
+async def coco_lifespan(builder: coco.EnvironmentBuilder) -> AsyncIterator[None]:
+    factory = hydradb.ConnectionFactory(
+        uri="neo4j://127.0.0.1:7687",
+        auth=("neo4j", "local-development-token-32-bytes"),
+        database="default",
+    )
+    builder.provide(GRAPH, factory)
+    yield
+    await factory.close()
+```
+
+The context key is the stable identity of the graph across runs. A second graph id gets its own key and its own factory.
+
+A local node:
+
+```bash
+mkdir -p .hydradb/store
+printf '%s\n' 'local-development-token-32-bytes' > .hydradb/auth-token
+chmod 600 .hydradb/auth-token
+# On Linux, the image runs as uid 10001:
+# sudo chown -R 10001:10001 .hydradb/store .hydradb/auth-token
+
+docker run -d --name hydradb \
+  -p 127.0.0.1:7687:7687 -p 127.0.0.1:8443:8443 -p 127.0.0.1:9090:9090 \
+  -v "$PWD/.hydradb/store:/data" \
+  -v "$PWD/.hydradb/auth-token:/run/secrets/auth-token:ro" \
+  -e CLOUD_PROVIDER=local -e LOCAL_PATH=/data \
+  -e GRAPH_NAMESPACE=default -e GRAPH_ID=default \
+  -e GRAPH_CELL_ID=cell-0 -e GRAPH_CELLS=cell-0 -e GRAPH_NODE_ID=node-0 \
+  -e GRAPH_ADVERTISED_BOLT_ADDR=127.0.0.1:7687 \
+  -e GRAPH_BOLT_NODE_ADDRESSES=node-0=127.0.0.1:7687 \
+  -e GRAPH_AUTH_TOKEN_FILE=/run/secrets/auth-token -e GRAPH_ALLOW_PLAINTEXT=true \
+  ghcr.io/hydra-db/hydradb:0.5.0
+
+curl -fsS http://127.0.0.1:9090/readyz && echo READY
+```
+
+`/readyz` is on port 9090 and returns an empty 200. `/healthz` is a different port.
+
+## As target
+
+Mount a node target and declare records. Mount a relationship target between two node targets and declare relationships. CocoIndex tracks what should exist and applies the diff.
+
+```python
+import cocoindex as coco
+from cocoindex.connectors import hydradb
+
+@coco.fn
+async def app_main() -> None:
+    people = await coco.use_mount(
+        hydradb.mount_node_target,
+        GRAPH,
+        "Person",
+        await hydradb.TableSchema.from_class(Person, primary_key="name"),
+        primary_key="name",
+    )
+    people.declare_record(row=Person(name="Ada"))
+
+    meetings = await coco.use_mount(
+        hydradb.mount_node_target,
+        GRAPH,
+        "Meeting",
+        await hydradb.TableSchema.from_class(Meeting, primary_key="id"),
+    )
+    attended = await coco.use_mount(
+        hydradb.mount_relationship_target,
+        GRAPH,
+        "ATTENDED",
+        people,
+        meetings,
+    )
+    attended.declare_relationship(from_id="Ada", to_id=1)
+```
+
+`declare_node_target` declares a node table that exists only so relationships can point at it. `managed_by="user"` tracks rows without deleting the label when the table is dropped; the default `"system"` owns the label.
+
+Writes of one graph run in one batch, ordered **node upserts, relationship upserts, relationship deletes, node deletes**. Each statement is auto-commit and chunked to 1000 rows (HydraDB rejects a batch over 1024). A transient driver error retries the chunk. The statements are idempotent, so a retry does not duplicate nodes or edges.
+
+### Identity
+
+HydraDB node ids are non-negative integers, and the id space is global: the same integer is the same node whatever the label. The connector hashes `(label, primary key)` with blake2b and keeps 63 bits. Two labels with the same key stay different nodes. The original primary key is stored as its own property, so you can still query by it.
+
+When the primary-key column is named `id`, that value is stored as `coco_pk`. HydraDB's `id` is the integer hash and cannot hold a second value. Any other primary-key name is stored under that name.
+
+```cypher
+MATCH (n:Person) WHERE n.name = 'Ada' RETURN n.id AS id, n.name AS name
+MATCH (n:Meeting) WHERE n.coco_pk = 1 RETURN n.id AS id
+```
+
+A relationship's key (the primary key you pass, or the id derived from the two endpoints) is stored as `coco_key`. The edge pattern's `id` is a hash of `(relationship type, key)`. Before each merge the connector deletes any edge of that type with the same `coco_key`, then merges. That is what moves an edge when its endpoints change: HydraDB does not accept `OPTIONAL MATCH` in a write, so the delete is its own statement. Verified on 0.5.0: a merge onto new endpoints leaves the old edge in place unless it is deleted first.
+
+Endpoint nodes are upserted with only their label before the relationship merge. Their properties belong to the node table. Setting the label on an id that already exists does not clear properties.
+
+The hash is 63 bits. Two different `(label, key)` pairs can theoretically land on one id. Each batch is checked for that and raises if it happens. A collision with a node written in an earlier batch is not checked.
+
+### Values
+
+Booleans, integers, finite floats, and strings are stored as themselves. `decimal`, `uuid`, `date`, `time`, `datetime`, and `timedelta` are stored as strings. `bytes` is base64. Lists, tuples, dicts, and NumPy arrays are JSON strings (`json.dumps`, dict keys sorted). A `None` property is removed: HydraDB rejects a null parameter, and setting the other properties leaves the old value in place.
+
+```python
+# tags=["a", "b"] is stored as the string '["a","b"]'
+```
+
+### Dropping a table
+
+Nothing creates a label in advance. Dropping a system-managed node table reads `MATCH (n:Label) RETURN n.id AS id` and `DETACH DELETE`s those ids, 1000 per statement, until the label is empty. Dropping a relationship table runs `MATCH ()-[r:TYPE]->() DELETE r`. The endpoints stay; a node table owns those.
+
+## What HydraDB does not do
+
+* No vector indexes, uniqueness constraints, or other indexes. `declare_vector_index` raises `NotImplementedError`. Put embeddings in a vector target (Postgres/pgvector, Qdrant, LanceDB, ...) keyed by the same primary key.
+* No Bolt transactions. A crash between the relationship delete and the merge leaves the edge absent until the chunk is retried.
+* No property maps (`SET n += $map`), no `ON CREATE` / `ON MATCH`, and no list or map property values.
+* One label per node upsert. Relationship patterns are directed and have one type.
+* Python only.
+
+## Schema
+
+`TableSchema` / `ColumnDef` describe properties for change tracking. HydraDB does not enforce the types. `TableSchema.from_class` reads a dataclass, NamedTuple, or Pydantic model. One primary-key column.
+
+`HydraType` overrides the encoding of a column:
+
+```python
+from typing import Annotated
+from cocoindex.connectors.hydradb import HydraType
+
+class Row:
+    name: str
+    score: Annotated[float, HydraType("STRING", encoder=str)]
+```
+
+A vector schema on a column is an error. HydraDB cannot index it.
