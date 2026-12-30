@@ -12,7 +12,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tests.common.kafka_stub import MockAIOConsumer, MockMessage, MockTopicPartition
+from tests.common.kafka_stub import (
+    MockAIOConsumer,
+    MockKafkaError,
+    MockMessage,
+    MockTopicPartition,
+)
 
 # ``tests.common.kafka_stub`` must be imported before the connector so that the
 # connector binds the stub SDK.
@@ -683,3 +688,109 @@ async def test_single_watcher_raises() -> None:
     with stream._watch_guard:  # simulate an already-active watch
         with pytest.raises(RuntimeError, match="single active watch"):
             await stream.watch(MagicMock())  # type: ignore[arg-type]
+
+
+# ============================================================================
+# Readiness when the consumer never gets the message below the high watermark
+# ============================================================================
+
+
+def _eof(*, partition: int = 0, offset: int = 0) -> MockMessage:
+    """What `poll()` returns at a partition's end with `enable.partition.eof`."""
+    return MockMessage(
+        partition=partition,
+        offset=offset,
+        error_val=MockKafkaError(MockKafkaError._PARTITION_EOF),
+    )
+
+
+def _assigning_consumer(
+    watermarks: dict[int, tuple[int, int]], *messages: MockMessage
+) -> MockAIOConsumer:
+    """A consumer assigned the given partitions of ``test-topic`` on subscribe."""
+    consumer = MockAIOConsumer()
+    for partition, (low, high) in watermarks.items():
+        consumer.set_watermarks("test-topic", partition, low, high)
+    consumer.enqueue(*messages)
+    original_subscribe = consumer.subscribe
+
+    async def patched_subscribe(topics: list[str], **kw: Any) -> None:
+        await original_subscribe(topics, **kw)
+        await consumer.trigger_assign(
+            [MockTopicPartition("test-topic", p) for p in watermarks]
+        )
+
+    consumer.subscribe = patched_subscribe  # type: ignore[method-assign, assignment]
+    return consumer
+
+
+class TestReadinessWithoutMessages:
+    @pytest.mark.asyncio
+    async def test_all_messages_expired(self) -> None:
+        """Retention removed every message, so there is nothing to wait for."""
+        consumer = _assigning_consumer({0: (5, 5)})
+        sub = MockSubscriber()
+        await _watch_until_done(topic_as_map(consumer, "test-topic"), sub)  # type: ignore[arg-type]
+        assert sub.ready_called
+
+    @pytest.mark.asyncio
+    async def test_expired_partition_does_not_hide_a_pending_one(self) -> None:
+        consumer = _assigning_consumer({0: (5, 5), 1: (3, 4)})
+        sub = MockSubscriber()
+        await _watch_until_done(topic_as_map(consumer, "test-topic"), sub)  # type: ignore[arg-type]
+        assert not sub.ready_called
+
+    @pytest.mark.asyncio
+    async def test_partition_end_before_any_message(self) -> None:
+        """`auto.offset.reset=latest` starts a new group past every message."""
+        consumer = _assigning_consumer({0: (0, 3)}, _eof(offset=3))
+        sub = MockSubscriber()
+        await _watch_until_done(topic_as_map(consumer, "test-topic"), sub)  # type: ignore[arg-type]
+        assert sub.ready_called
+
+    @pytest.mark.asyncio
+    async def test_partition_end_after_transaction_marker(self) -> None:
+        """A transaction's commit marker takes an offset but is never delivered."""
+        consumer = _assigning_consumer(
+            {0: (0, 2)},
+            MockMessage(offset=0, key=b"k", value=b"v"),
+            _eof(offset=2),
+        )
+        sub = MockSubscriber()
+        await _watch_until_done(topic_as_map(consumer, "test-topic"), sub)  # type: ignore[arg-type]
+        assert sub.ready_called
+
+    @pytest.mark.asyncio
+    async def test_partition_end_waits_for_messages_in_flight(self) -> None:
+        ready_calls = 0
+
+        def on_commit() -> None:
+            nonlocal ready_calls
+            ready_calls += state.is_caught_up()
+
+        state = _PartitionState(
+            MockAIOConsumer(),  # type: ignore[arg-type]
+            "t",
+            0,
+            high_watermark=2,
+            committed_offset=0,
+            on_commit=on_commit,
+        )
+        handle = MockComponentMountHandle()
+        state.track(0, handle)
+        state.end_reached()
+        assert ready_calls == 0
+
+        handle.set_ready()
+        await asyncio.sleep(0.05)
+        assert ready_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_other_errors_do_not_signal_the_end(self) -> None:
+        consumer = _assigning_consumer(
+            {0: (0, 3)},
+            MockMessage(error_val=MockKafkaError(MockKafkaError._TRANSPORT)),
+        )
+        sub = MockSubscriber()
+        await _watch_until_done(topic_as_map(consumer, "test-topic"), sub)  # type: ignore[arg-type]
+        assert not sub.ready_called

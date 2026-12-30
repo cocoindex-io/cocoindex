@@ -660,6 +660,8 @@ consumer = AIOConsumer({
     "bootstrap.servers": "<oci-streaming-bootstrap-host>:9092",
     "group.id": "my-group",
     "enable.auto.commit": "false",
+    "auto.offset.reset": "earliest",
+    "enable.partition.eof": True,
 })
 topic_stream = kafka.topic_as_stream(consumer, ["object-storage-events"])
 
@@ -751,6 +753,8 @@ async def app_main(
         "bootstrap.servers": "<oci-streaming-host>:9092",
         "group.id": "my-group",
         "enable.auto.commit": "false",
+        "auto.offset.reset": "earliest",
+        "enable.partition.eof": True,
     })
     topic_stream = kafka.topic_as_stream(consumer, ["object-storage-events"])
 

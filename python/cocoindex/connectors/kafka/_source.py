@@ -23,7 +23,11 @@ from typing_extensions import deprecated
 from cocoindex._internal.extras import install_hint
 
 try:
-    from confluent_kafka import Message, TopicPartition  # type: ignore[import-not-found]
+    from confluent_kafka import (  # type: ignore[import-not-found]
+        KafkaError,
+        Message,
+        TopicPartition,
+    )
     from confluent_kafka.aio import AIOConsumer  # type: ignore[import-not-found]
 except ImportError as e:
     raise ImportError(
@@ -93,6 +97,17 @@ class _PartitionState:
     def is_caught_up(self) -> bool:
         """Whether this partition has consumed up to its initial high watermark."""
         return self._committed_offset >= self._high_watermark
+
+    def end_reached(self) -> None:
+        """Lower the high watermark to what the consumer was given.
+
+        Called when the consumer reports the end of the partition: the offsets
+        between its last message and the high watermark hold no message for it.
+        Messages still in flight have to complete first.
+        """
+        end = self._inflight[-1] + 1 if self._inflight else self._committed_offset
+        self._high_watermark = min(self._high_watermark, end)
+        self._on_commit()
 
     def track(self, offset: int, handle: ReadyAwaitable) -> None:
         """Register an inflight offset with its readiness handle.
@@ -196,6 +211,12 @@ class _OffsetTracker:
             self._partitions[key] = state
         return state
 
+    def end_reached(self, topic: str, partition: int) -> None:
+        """Handle the consumer reaching the end of a partition."""
+        state = self._partitions.get((topic, partition))
+        if state is not None:
+            state.end_reached()
+
     def add(
         self,
         topic: str,
@@ -290,19 +311,21 @@ class TopicStream:
                 committed = await self._consumer.committed(partitions)
                 for tp, committed_tp in zip(partitions, committed):
                     try:
-                        _, high = await self._consumer.get_watermark_offsets(tp)
+                        low, high = await self._consumer.get_watermark_offsets(tp)
                     except Exception:
                         _logger.exception(
                             "Failed to get watermark offsets for %s/%d",
                             tp.topic,
                             tp.partition,
                         )
-                        high = 0
+                        low = high = 0
                     tracker.add(
                         tp.topic,
                         tp.partition,
                         high_watermark=high,
-                        committed_offset=max(committed_tp.offset, 0),
+                        # Messages below the low watermark are gone (retention),
+                        # so none of them is left to wait for.
+                        committed_offset=max(committed_tp.offset, low),
                     )
             # Check if already caught up (e.g. empty topic, or fully consumed)
             tracker._check_ready()
@@ -320,13 +343,20 @@ class TopicStream:
 
         async def _process_message(msg: Message | None) -> None:
             """Forward a polled message to the subscriber and track its offset."""
-            if msg is None or msg.error() is not None:
-                if msg is not None:
-                    _logger.error("Consumer error: %s", msg.error())
+            if msg is None:
                 return
 
             topic: str = msg.topic()  # type: ignore[assignment]
             partition: int = msg.partition()  # type: ignore[assignment]
+            error = msg.error()
+            if error is not None:
+                # Reported only with `enable.partition.eof`.
+                if error.code() == KafkaError._PARTITION_EOF:
+                    tracker.end_reached(topic, partition)
+                else:
+                    _logger.error("Consumer error: %s", error)
+                return
+
             offset: int = msg.offset()  # type: ignore[assignment]
 
             part_state = tracker.get_or_create(topic, partition)

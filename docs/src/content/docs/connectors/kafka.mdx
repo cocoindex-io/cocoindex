@@ -79,6 +79,8 @@ consumer = AIOConsumer({
     "bootstrap.servers": "localhost:9092",
     "group.id": "my-group",
     "enable.auto.commit": "false",
+    "auto.offset.reset": "earliest",
+    "enable.partition.eof": True,
 })
 ```
 
@@ -234,6 +236,15 @@ A consumer with a `consumer_group` commits the offsets of the records a live run
 
 The feed signals readiness after catching up to the high watermark offsets that existed when consumption started. After that, it continues consuming indefinitely until the app is stopped.
 
+<Lang only="python">
+
+Two settings of the `AIOConsumer` matter here:
+
+- `"auto.offset.reset": "earliest"` makes a new consumer group read the messages already in the topic. The default, `latest`, skips them.
+- `"enable.partition.eof": True` lets the feed see that it reached the end of a partition. Set it when the last offsets of a partition may never be delivered: with `latest`, or when a transactional producer writes the topic. Otherwise the feed is not ready until a new message arrives in each such partition.
+
+</Lang>
+
 ### Example
 
 {/* Rust: examples/rust/kafka_consume/src/main.rs */}
@@ -266,6 +277,8 @@ async def app_main(outdir: pathlib.Path) -> None:
         "bootstrap.servers": "localhost:9092",
         "group.id": "my-group",
         "enable.auto.commit": "false",
+        "auto.offset.reset": "earliest",
+        "enable.partition.eof": True,
     })
     items = kafka.topic_as_map(consumer, "my-topic")
     await coco.mount_each(process_message, items, target)
@@ -354,6 +367,8 @@ async def app_main(outdir: pathlib.Path) -> None:
             "bootstrap.servers": "localhost:9092",
             "group.id": "my-group",
             "enable.auto.commit": "false",
+            "auto.offset.reset": "earliest",
+            "enable.partition.eof": True,
         })
         items = kafka.topic_as_map(consumer, topic)
         await coco.mount_each(
@@ -517,6 +532,8 @@ consumer = AIOConsumer({
     "bootstrap.servers": "localhost:9092",
     "group.id": "my-group",
     "enable.auto.commit": "false",
+    "auto.offset.reset": "earliest",
+    "enable.partition.eof": True,
 })
 topic_stream = kafka.topic_as_stream(consumer, ["object-storage-events"])
 

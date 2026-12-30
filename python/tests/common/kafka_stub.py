@@ -2,8 +2,8 @@
 
 Importing this module registers stub ``confluent_kafka`` and
 ``confluent_kafka.aio`` modules in ``sys.modules`` that carry every name the
-connector package imports: ``Message``, ``TopicPartition`` and ``AIOConsumer``
-for ``cocoindex.connectors.kafka._source``, and ``AIOProducer`` for
+connector package imports: ``KafkaError``, ``Message``, ``TopicPartition`` and
+``AIOConsumer`` for ``cocoindex.connectors.kafka._source``, and ``AIOProducer`` for
 ``cocoindex.connectors.kafka._target``. Because the package imports both
 halves, they bind these same stub classes whichever test module imports the
 connector first, keeping the test modules independent of pytest's collection
@@ -18,6 +18,19 @@ from collections import deque
 from typing import Any
 
 from .module_utils import install_stub_module
+
+
+class MockKafkaError:
+    """Mock confluent_kafka.KafkaError."""
+
+    _PARTITION_EOF = -191
+    _TRANSPORT = -195
+
+    def __init__(self, code: int) -> None:
+        self._code = code
+
+    def code(self) -> int:
+        return self._code
 
 
 class MockTopicPartition:
@@ -157,5 +170,9 @@ _aio = install_stub_module(
     "confluent_kafka.aio", AIOConsumer=MockAIOConsumer, AIOProducer=MockAIOProducer
 )
 install_stub_module(
-    "confluent_kafka", Message=MockMessage, TopicPartition=MockTopicPartition, aio=_aio
+    "confluent_kafka",
+    KafkaError=MockKafkaError,
+    Message=MockMessage,
+    TopicPartition=MockTopicPartition,
+    aio=_aio,
 )
