@@ -49,6 +49,9 @@ _MAX_APPLYING = 1024
 # The most events looked at before other tasks on the event loop get a turn.
 _EVENTS_PER_TURN = 1000
 
+# How often a watch looks for its root while the root does not exist.
+_ROOT_POLL_INTERVAL = datetime.timedelta(seconds=1)
+
 
 @dataclasses.dataclass(slots=True)
 class _Pending:
@@ -169,6 +172,12 @@ class DirWatch:
     The tasks of different paths run side by side, so a slow component holds
     up no other file. A path has one task at a time: a path that comes due
     while its task runs is applied again once that task has finished.
+
+    A root missing when ``run`` starts fails it, as it fails a walk. A root
+    removed after the initial scan is rescanned (it scans as empty, so its
+    files' components go), then looked for until it is back, when it is
+    watched and rescanned again. ``on_initial_scan`` is called once the
+    initial scan is done.
     """
 
     def __init__(
@@ -182,12 +191,14 @@ class DirWatch:
         rescan_interval: datetime.timedelta | None,
         debounce: datetime.timedelta,
         debounce_max_wait: datetime.timedelta,
+        on_initial_scan: Callable[[], None],
     ) -> None:
         self._subscriber = subscriber
         self._root = root
         self._root_resolved = root_resolved
         self._recursive = recursive
         self._is_file_included = is_file_included
+        self._on_initial_scan = on_initial_scan
         # The event loop's clock counts seconds.
         self._rescan_seconds = (
             None if rescan_interval is None else rescan_interval.total_seconds()
@@ -212,11 +223,17 @@ class DirWatch:
         self._applying: dict[Path, _Applying] = {}
         # What the first task to fail raised.
         self._failure: BaseException | None = None
+        # An event on the root itself (removed or moved away) ended its
+        # OS-level watch: the root is to be watched afresh and rescanned.
+        self._root_changed = False
 
     async def run(self) -> None:
+        if not self._root_resolved.is_dir():
+            raise ValueError(f"Path is not a directory: {self._root_resolved}")
         observer = self._start_observer()
         try:
             await self._subscriber.update_all()
+            self._on_initial_scan()
             await self._subscriber.mark_ready()
 
             last_rescan = self._loop.time()
@@ -236,7 +253,8 @@ class DirWatch:
                     # do a full rescan to catch anything the old watcher may
                     # have silently dropped. Changes already seen stay due:
                     # the rescan covers them only if it succeeds.
-                    await asyncio.to_thread(_stop_observer, observer)
+                    if observer is not None:
+                        await asyncio.to_thread(_stop_observer, observer)
                     observer = self._start_observer()
                     await self._rescan()
                     last_rescan = self._loop.time()
@@ -244,6 +262,18 @@ class DirWatch:
 
                 for _ in range(min(len(self._events), _EVENTS_PER_TURN)):
                     self._note_event(*self._events.popleft())
+
+                if self._root_changed or (
+                    observer is None and self._root_resolved.is_dir()
+                ):
+                    # The root went away, or it is back: watch it afresh (or
+                    # look for it while it is gone) and walk it.
+                    self._root_changed = False
+                    if observer is not None:
+                        await asyncio.to_thread(_stop_observer, observer)
+                    observer = self._start_observer()
+                    await self._rescan()
+                    continue
 
                 if self._rescans.pop_due(now):
                     await self._rescan()
@@ -266,10 +296,18 @@ class DirWatch:
                     await asyncio.sleep(0)
                     continue
 
+                # While the root is gone, no watcher reports its return: look
+                # for it.
+                next_root_poll = (
+                    now + _ROOT_POLL_INTERVAL.total_seconds()
+                    if observer is None
+                    else None
+                )
                 wake_times = [
                     t
                     for t in (
                         next_rescan,
+                        next_root_poll,
                         self._changes.next_due(),
                         self._rescans.next_due(),
                     )
@@ -292,22 +330,30 @@ class DirWatch:
                 # interpreter shutdown the default executor may already be
                 # closed, so fall back to a synchronous call (TypeError is
                 # suppressed inside _stop_observer).
-                try:
-                    await asyncio.to_thread(_stop_observer, observer)
-                except RuntimeError:
-                    _stop_observer(observer)
+                if observer is not None:
+                    try:
+                        await asyncio.to_thread(_stop_observer, observer)
+                    except RuntimeError:
+                        _stop_observer(observer)
 
-    def _start_observer(self) -> BaseObserver:
+    def _start_observer(self) -> BaseObserver | None:
+        """Watch the root; ``None`` while the root does not exist."""
+        if not self._root_resolved.is_dir():
+            return None
         observer = watchdog.observers.Observer()
-        observer.schedule(
-            _EventForwarder(self._loop, self._on_event),
-            str(self._root_resolved),
-            recursive=self._recursive,
-        )
-        # Observer.start() is synchronous and arms the OS-level watch
-        # (e.g. inotify / FSEvents) before returning, so a scan that
-        # follows cannot miss events that occur after this point.
-        observer.start()
+        try:
+            observer.schedule(
+                _EventForwarder(self._loop, self._on_event),
+                str(self._root_resolved),
+                recursive=self._recursive,
+            )
+            # Observer.start() is synchronous and arms the OS-level watch
+            # (e.g. inotify / FSEvents) before returning, so a scan that
+            # follows cannot miss events that occur after this point.
+            observer.start()
+        except OSError:
+            # The root went away between the check and the watch.
+            return None
         return observer
 
     def _on_event(self, event: FileSystemEvent) -> None:
@@ -320,6 +366,14 @@ class DirWatch:
         # affected path in src_path. src_path/dest_path are typed
         # as bytes | str — normalize via fsdecode.
         src_path = os.fsdecode(event.src_path)
+        # The root itself removed or moved away (a change inside the root
+        # reports the root as modified too: that is no such event).
+        if (
+            event.event_type in (EVENT_TYPE_DELETED, EVENT_TYPE_MOVED)
+            and Path(src_path) == self._root_resolved
+        ) or not self._root_resolved.is_dir():
+            self._root_changed = True
+            return
         if event.event_type == EVENT_TYPE_MOVED and event.dest_path:
             paths: list[tuple[str, str]] = [
                 (EVENT_TYPE_DELETED, src_path),
