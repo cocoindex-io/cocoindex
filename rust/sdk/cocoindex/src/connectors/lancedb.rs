@@ -1250,7 +1250,7 @@ impl RowHandler {
                     else {
                         return Ok(());
                     };
-                    apply_rows(table, &spec, upserts, deletes, &optimize_counter).await
+                    apply_rows(&table, &spec, upserts, deletes, &optimize_counter).await
                 }
             },
         )
@@ -1268,7 +1268,9 @@ impl RowHandler {
 /// A reused handle moves to the table's latest version first: a merge joins
 /// against the version its handle has checked out, and a handle does not
 /// reload by itself under the default read consistency. Another handle may have
-/// written since (an index sink, or the table sink recreating the table).
+/// written since (an index sink, or the table sink recreating the table). A
+/// handle whose table was recreated can stay on the old table (see
+/// [`is_behind_a_recreated_table`]); the batch then opens the table again.
 ///
 /// Returns `None` (nothing to do) for a batch of only deletes (`only_deletes`)
 /// on a missing table: the rows went with the table. On `App::drop_state` the
@@ -1276,15 +1278,27 @@ impl RowHandler {
 /// delete must not create the table again. The table's existence is checked
 /// only when a delete-only batch has no handle yet or its handle fails to
 /// reload, so a batch on a live, cached handle still lists no tables.
-async fn open_table_for_rows<'a>(
-    cache: &'a OnceCell<Table>,
+async fn open_table_for_rows(
+    cache: &OnceCell<Table>,
     db: &LanceDatabase,
     spec: &TableSpec,
     only_deletes: bool,
-) -> Result<Option<&'a Table>> {
+) -> Result<Option<Table>> {
+    let open = async || {
+        db.conn
+            .open_table(&spec.table_name)
+            .execute()
+            .await
+            .map_err(|e| Error::engine(format!("lancedb open table: {e}")))
+    };
     if let Some(table) = cache.get() {
-        return match table.checkout_latest().await {
-            Ok(()) => Ok(Some(table)),
+        let reloaded = match table.checkout_latest().await {
+            Ok(()) => is_behind_a_recreated_table(table).await,
+            Err(e) => Err(e),
+        };
+        return match reloaded {
+            Ok(false) => Ok(Some(table.clone())),
+            Ok(true) => open().await.map(Some),
             Err(_) if only_deletes && !table_exists(db, &spec.table_name).await? => Ok(None),
             Err(e) => Err(Error::engine(format!("lancedb reload table: {e}"))),
         };
@@ -1297,14 +1311,24 @@ async fn open_table_for_rows<'a>(
             if spec.managed_by.is_system() {
                 ensure_table(db, spec, false).await?;
             }
-            db.conn
-                .open_table(&spec.table_name)
-                .execute()
-                .await
-                .map_err(|e| Error::engine(format!("lancedb open table: {e}")))
+            open().await
         })
         .await
-        .map(Some)
+        .map(|table| Some(table.clone()))
+}
+
+/// Whether `table`, a handle just moved to the latest version, is still on a
+/// table that was dropped and created again since. The versions of the new table
+/// start again at 1, and `checkout_latest` ignores a latest version lower than
+/// the one the handle has, so the handle keeps naming deleted files, and a write
+/// through it can break the new table. No release up to lancedb 0.42.1 has the
+/// fix (lancedb/lancedb#7395); drop this check with the one that does.
+async fn is_behind_a_recreated_table(table: &Table) -> lancedb::Result<bool> {
+    let Some(dataset) = table.dataset() else {
+        return Ok(false);
+    };
+    let dataset = dataset.get().await?;
+    Ok(dataset.latest_version_id().await? < dataset.version().version)
 }
 
 async fn apply_rows(
@@ -2825,7 +2849,7 @@ mod tests {
             row.insert("id".into(), JsonValue::from(id));
             row.insert("name".into(), JsonValue::from("n"));
             row.insert("embedding".into(), JsonValue::from(vec![0.1, 0.2, 0.3]));
-            apply_rows(table, &spec, vec![row], vec![], &counter)
+            apply_rows(&table, &spec, vec![row], vec![], &counter)
                 .await
                 .unwrap();
         }
@@ -2843,7 +2867,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            apply_rows(table, &spec, rows, vec![], &counter)
+            apply_rows(&table, &spec, rows, vec![], &counter)
                 .await
                 .unwrap();
             table.count_rows(None).await.unwrap()
@@ -2860,6 +2884,65 @@ mod tests {
         drop_table(&db, "docs").await.unwrap();
         create_empty_table(&db, &spec).await.unwrap();
         assert_eq!(batch(vec![row(9, "new")]).await, 1);
+    }
+
+    /// A batch follows a recreated table whatever its version is by then: lower
+    /// than the one the handle has, the same, or higher.
+    #[tokio::test]
+    async fn a_row_batch_follows_a_recreated_table_at_any_version() {
+        for ahead in [-1_i64, 0, 1] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let db = LanceDatabase::connect(tempdir.path().to_str().unwrap())
+                .await
+                .unwrap();
+            let spec = TableSpec {
+                table_name: "docs".to_string(),
+                table_schema: schema(),
+                managed_by: ManagedBy::System,
+            };
+            let handler = RowHandler::new("db".to_string(), spec.clone(), BTreeSet::new());
+            let counter = std::sync::atomic::AtomicU64::new(0);
+            let row = |id: i64| {
+                let mut row = Map::new();
+                row.insert("id".into(), JsonValue::from(id));
+                row.insert("name".into(), JsonValue::from("n"));
+                row.insert("embedding".into(), JsonValue::from(vec![0.1, 0.2, 0.3]));
+                row
+            };
+            let batch = async |id: i64| {
+                let table = open_table_for_rows(&handler.table, &db, &spec, false)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                apply_rows(&table, &spec, vec![row(id)], vec![], &counter)
+                    .await
+                    .unwrap();
+                table.version().await.unwrap()
+            };
+            batch(1).await;
+            batch(2).await;
+            let cached = batch(3).await as i64;
+
+            drop_table(&db, "docs").await.unwrap();
+            create_empty_table(&db, &spec).await.unwrap();
+            let other = db.conn.open_table("docs").execute().await.unwrap();
+            let mut rows = 0;
+            while (other.version().await.unwrap() as i64) < cached + ahead {
+                rows += 1;
+                apply_rows(&other, &spec, vec![row(100 + rows)], vec![], &counter)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(other.version().await.unwrap() as i64, cached + ahead);
+
+            batch(9).await;
+            let fresh = db.conn.open_table("docs").execute().await.unwrap();
+            assert_eq!(
+                fresh.count_rows(None).await.unwrap() as i64,
+                rows + 1,
+                "new table {ahead} versions ahead of the handle"
+            );
+        }
     }
 
     /// A batch of only row deletes on a table that is already gone does
