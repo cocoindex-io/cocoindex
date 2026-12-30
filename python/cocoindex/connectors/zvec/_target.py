@@ -53,6 +53,7 @@ import msgspec
 
 import cocoindex as coco
 from cocoindex.connectorkits import statediff, target
+from cocoindex.connectorkits._json import json_default
 from cocoindex.connectorkits.fingerprint import fingerprint_object
 from cocoindex._internal.context_keys import ContextKey, ContextProvider
 from cocoindex._internal.datatype import (
@@ -309,7 +310,7 @@ _ARRAY_ELEM_MAPPINGS: dict[type, Any] = {
 
 
 def _json_encoder(value: Any) -> str:
-    return json.dumps(value, default=str)
+    return json.dumps(value, default=json_default)
 
 
 def _dense_vector_data_type(dtype: np.dtype) -> Any:

@@ -43,6 +43,7 @@ import numpy as np
 
 import cocoindex as coco
 from cocoindex.connectorkits import statediff, target
+from cocoindex.connectorkits._json import json_default
 from cocoindex.connectorkits.fingerprint import fingerprint_object
 from cocoindex._internal.datatype import (
     AnyType,
@@ -107,7 +108,7 @@ class LanceType(NamedTuple):
 
 def _json_encoder(value: Any) -> str:
     """Encode a value to JSON string for LanceDB."""
-    return json.dumps(value, default=str)
+    return json.dumps(value, default=json_default)
 
 
 class _TypeMapping(NamedTuple):
