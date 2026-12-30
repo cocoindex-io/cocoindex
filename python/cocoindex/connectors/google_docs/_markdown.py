@@ -555,9 +555,14 @@ def _render_runs(runs: tuple[Run, ...]) -> str:
             after = runs[index + 1].text[:1] if index + 1 < len(runs) else ""
             if runs[index + 1 :] and (runs[index + 1].bold or runs[index + 1].italic):
                 after = "*"
-            # ``_`` cannot open or close next to a letter; ``*`` closes wrongly
-            # right before ``**``.
-            marker = "_" if not before.isalnum() and not after.isalnum() else "*"
+            # ``_`` cannot open or close next to a letter, and right after
+            # another ``_`` it reads as ``__``; ``*`` closes wrongly right
+            # before ``**``.
+            marker = (
+                "_"
+                if not before.isalnum() and not after.isalnum() and before != "_"
+                else "*"
+            )
             inner = f"{marker}{inner}{marker}"
         if run.link is not None:
             inner = f"[{inner}]({run.link})"

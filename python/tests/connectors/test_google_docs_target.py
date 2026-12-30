@@ -1694,6 +1694,7 @@ _ROUND_TRIP = [
     "**bold**, *italic*, ***both***, `code`, `` a ` b ``, and **bold `code`**",
     "a [link](https://e.com/a_(b)), <https://e.com/c>, https://e.com/d. done",
     "snake_case and _italic_ and __bold__ and a*b*c",
+    "italic code *(`--dry-run`)* and *`src`/`dst`*",
     "- item with **bold**\n  - nested *italic*\n    - deeper `code`\n- back",
     "## Heading with *style* and a #tag #",
     "# Top\n\n### Skips a level",
