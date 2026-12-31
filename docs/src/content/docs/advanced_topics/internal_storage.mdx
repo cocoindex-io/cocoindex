@@ -86,6 +86,18 @@ Only `Environment::from_registered()` reads `COCOINDEX_DB`. A plain `Environment
 
 Opening a `db_path` opens its LMDB environment, and LMDB allows one environment per path per process. Opening the same path again while the first one is still held fails. See [Closing an Environment](./multiple_environments#closing-an-environment) for when an explicit environment releases its store, and the error you get when you reopen a path too early.
 
+## Moving the database
+
+The `db_path` is a directory, and the state lives in an `mdb/` subdirectory inside it (`data.mdb` and `lock.mdb`). CocoIndex does not record the database's own location in it, so you can move it to another disk or machine by moving the whole directory:
+
+1. Stop every process that has the database open, so no write is in flight.
+2. Move or copy the whole `db_path` directory, not only `data.mdb`.
+3. Point `COCOINDEX_DB` or `db_path` at the new location. A relative path resolves against the working directory, so prefer an absolute path.
+
+The database only describes what CocoIndex wrote to your targets, so move it together with those targets, or make sure the app on the new machine can reach the same ones. Pairing a moved database with different, empty targets leaves CocoIndex believing data exists that does not.
+
+Don't copy the directory while an app is running, and don't run two copies against the same targets: each would track its own view of them.
+
 ## LMDB tuning
 
 <Lang only="python">
