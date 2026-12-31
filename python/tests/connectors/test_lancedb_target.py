@@ -1473,7 +1473,7 @@ async def test_execute_deletes_escapes_string_pk() -> None:
             _target._RowAction(key=("O'Brien",), value=None),
         ],
     )
-    assert delete_filters == ["`id` = 'O''Brien'"]
+    assert delete_filters == ["`id` IN ('O''Brien')"]
 
 
 @pytest.mark.asyncio
@@ -1601,6 +1601,50 @@ async def test_delete_row_by_key_type(
     source_rows = [{column: kept_key, "name": "kept"}]
     await app.update()
     assert [row["name"] for row in await _read_rows(conn, table_name)] == ["kept"]
+
+
+@pytest.mark.asyncio
+@requires_lancedb
+@pytest.mark.parametrize("primary_key", [["id"], ["doc", "id"]], ids=["one", "two"])
+async def test_deletes_commit_once_per_chunk(
+    lancedb_dir: Path, primary_key: list[str]
+) -> None:
+    """Deleting many rows adds a table version per chunk of keys, not per row."""
+    num_deleted = _target._DELETE_KEYS_PER_FILTER + 1
+    conn = await lancedb.connect_async(str(lancedb_dir))
+    table_name = "test_batch_deletes"
+    table_schema = lancedb.TableSchema(
+        columns={
+            "doc": lancedb.ColumnDef(type=pa.string(), nullable=False),
+            "id": lancedb.ColumnDef(type=pa.int64(), nullable=False),
+        },
+        primary_key=primary_key,
+    )
+    # With the composite key, "b" has the ids that are deleted from "a".
+    kept = [{"doc": "a", "id": num_deleted}]
+    if len(primary_key) > 1:
+        kept += [{"doc": "b", "id": i} for i in range(num_deleted)]
+    source_rows = [{"doc": "a", "id": i} for i in range(num_deleted)] + kept
+
+    async def declare_table_and_rows() -> None:
+        table = await lancedb.mount_table_target(LANCEDB_DB, table_name, table_schema)
+        for row in source_rows:
+            table.declare_row(row=row)
+
+    env = _make_env(conn, f"test_deletes_commit_once_per_chunk__{len(primary_key)}")
+    app = coco.App(
+        coco.AppConfig(name="test_lancedb_batch_deletes", environment=env),
+        declare_table_and_rows,
+    )
+    await app.update()
+    initial_version = await _read_table_version(conn, table_name)
+
+    source_rows = kept
+    await app.update()
+
+    rows = await _read_rows(conn, table_name)
+    assert sorted(rows, key=lambda r: (r["doc"], r["id"])) == kept
+    assert await _read_table_version(conn, table_name) == initial_version + 2
 
 
 @requires_lancedb
