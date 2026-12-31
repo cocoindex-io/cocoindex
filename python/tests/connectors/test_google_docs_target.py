@@ -1466,6 +1466,23 @@ def test_read_doc_edits_hands_back_a_persons_edits_against_the_declared_markdown
     assert setup.google.writes() == []  # reading writes nothing
 
 
+def test_reading_back_a_markdown_example_preserves_the_following_section(
+    setup: Setup,
+) -> None:
+    declared = (
+        "# Example\n\nDraft snippet\n\n"
+        "~~~markdown\n```python\nprint(1)\n```\n~~~\n\n"
+        "## Sources\n\n[Report](https://example.org)"
+    )
+    setup.run(setup.app("read_example"), declared)
+    setup.google.only_doc().person_replace("Draft snippet", "Edited snippet")
+
+    read = _read(setup, declared)
+    assert read is not None
+    assert [edit.heading_path for edit in read.edits] == [("Example",)]
+    assert _blocks(read.content) == _blocks(declared.replace("Draft", "Edited"))
+
+
 def test_declaring_the_content_read_back_makes_the_blocks_the_targets_again(
     setup: Setup, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1693,6 +1710,7 @@ _ROUND_TRIP = [
     "plain words, with punctuation: a; b! (c) [d] e_f *g* `h` <i> 1. 2) #3 \\\\ ~",
     "**bold**, *italic*, ***both***, `code`, `` a ` b ``, and **bold `code`**",
     "a [link](https://e.com/a_(b)), <https://e.com/c>, https://e.com/d. done",
+    "~~~markdown\nuse `` as a delimiter\n~~~\n\n## After",
     "snake_case and _italic_ and __bold__ and a*b*c",
     "- item with **bold**\n  - nested *italic*\n    - deeper `code`\n- back",
     "## Heading with *style* and a #tag #",
