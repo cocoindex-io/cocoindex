@@ -339,13 +339,13 @@ ignore_missing_imports = true
 
 ### 2. Documentation
 
-Create connector documentation at `docs/docs/connectors/<connector_name>.md`:
+Create connector documentation at `docs/src/content/docs/connectors/<connector_name>.mdx`:
 
-- Follow the structure of existing connector docs (e.g., `postgres.md`, `sqlite.md`)
+- Follow the structure of existing connector docs (e.g., `postgres.mdx`, `sqlite.mdx`)
 - Include: connection setup, target state APIs, schema definition, type mappings, examples
 - Add a note about optional dependencies if applicable
 
-Update `docs/sidebars.ts` to include the new connector:
+Update `docs/src/data/docs-sidebar.ts` to include the new connector:
 
 ```typescript
 {
@@ -353,7 +353,7 @@ Update `docs/sidebars.ts` to include the new connector:
   label: 'Connectors',
   items: [
     // ... existing connectors ...
-    'connectors/<connector_name>',  // Add in alphabetical order
+    { type: 'doc', slug: 'connectors/<connector_name>', label: '<Connector Name>' },  // Add in alphabetical order
   ],
 },
 ```
@@ -458,7 +458,7 @@ For targets with auxiliary child states (e.g., indexes on a database table), see
 
 For complete implementation details and examples, see:
 
-- `docs/docs/advanced_topics/custom_target_connector.md` - Full documentation
+- `docs/src/content/docs/advanced_topics/custom_target_connector.mdx` - Full documentation
 - `python/cocoindex/connectors/localfs/_target.py` - File system target connector (sync API, nested directory targets)
 - `python/cocoindex/connectors/sqlite/_target.py` - SQLite target connector (sync API, two-level table/row targets, vector support)
 - `python/cocoindex/connectors/postgres/_target.py` - PostgreSQL target connector (async API, two-level table/row targets, vector support, attachment providers)

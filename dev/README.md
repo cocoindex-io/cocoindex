@@ -18,7 +18,7 @@ python dev/generate_cli_docs.py
 
 - Extracts help messages from all Click commands in `python/cocoindex/cli.py`
 - Generates comprehensive Markdown documentation with properly formatted tables
-- Saves the output to `docs/docs/core/cli.mdx`
+- Saves the output to `docs/src/content/docs/cli.mdx`
 - Only updates the file if content has changed (avoids unnecessary git diffs)
 - Automatically escapes HTML-like tags to prevent MDX parsing issues
 - Wraps URLs with placeholders in code blocks for proper rendering
@@ -26,7 +26,7 @@ python dev/generate_cli_docs.py
 **Integration:**
 
 - Runs automatically as a prek hook when `python/cocoindex/cli.py` is modified
-- The generated documentation is directly imported into `docs/docs/core/cli.mdx` via MDX import
+- The generated documentation is directly imported into `docs/src/content/docs/cli.mdx` via MDX import
 - Provides seamless single-page CLI documentation experience without separate reference pages
 
 **Dependencies:**
