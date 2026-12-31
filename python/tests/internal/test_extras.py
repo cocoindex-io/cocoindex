@@ -29,6 +29,7 @@ _CONNECTORS = [
     ("google_drive", "googleapiclient", "google_drive"),
     ("iggy", "apache_iggy", "iggy"),
     ("kafka", "confluent_kafka", "kafka"),
+    ("ladybug", "ladybug", "ladybug"),
     ("lancedb", "lancedb", "lancedb"),
     ("neo4j", "neo4j", "neo4j"),
     ("oci_object_storage", "oci", "oci"),
