@@ -312,6 +312,29 @@ class TestDirWalkerWalkSync:
         assert "code.py" in names
         assert "lib.js" not in names
 
+    def test_negated_exclusion_with_wildcards_reaches_files(
+        self, tmp_path: Path
+    ) -> None:
+        for name in (
+            ".github/workflows/ci.yml",
+            ".github/CODEOWNERS",
+            ".git/config",
+            "src/main.py",
+        ):
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x")
+
+        matcher = PatternFilePathMatcher(
+            excluded_patterns=["**/.*", "!**/.github/workflows/*.yml"]
+        )
+        walker = DirWalker(tmp_path, recursive=True, path_matcher=matcher)
+        paths = {
+            file.file_path.path.relative_to(tmp_path).as_posix()
+            for file in walker._walk_sync()
+        }
+        assert paths == {".github/workflows/ci.yml", "src/main.py"}
+
     def test_file_objects_have_metadata(self, tmp_path: Path) -> None:
         f = tmp_path / "sized.bin"
         f.write_bytes(b"1234567890")

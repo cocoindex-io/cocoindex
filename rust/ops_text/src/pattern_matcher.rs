@@ -83,14 +83,69 @@ fn brace_expand(pattern: &str) -> Vec<String> {
     vec![pattern.to_string()]
 }
 
+/// Returns the globs of the directories that can lie above a match of `pattern`, e.g.
+/// ``a/b*/c.txt`` → ``["a", "a/b*"]``.  `pattern` must be brace-expanded.
+///
+/// The pattern is cut at each ``/``, and after each ``*``, because in globset's default
+/// syntax ``*`` spans directories too: ``a/*.txt`` matches ``a/b/c.txt``, so its
+/// ancestors are ``["a", "a/*"]``.  Neither character counts inside a character class.
+///
+/// Prefixes made only of wildcards, such as the ``**`` of ``**/.env``, are left out: they
+/// match every directory, so keeping them would turn off pruning altogether.
+fn ancestor_dir_patterns(pattern: &str) -> Vec<&str> {
+    let mut prefixes = Vec::new();
+    let mut in_class = false;
+    for (i, c) in pattern.char_indices() {
+        let end = match c {
+            '[' => {
+                in_class = true;
+                continue;
+            }
+            ']' => {
+                in_class = false;
+                continue;
+            }
+            '/' if !in_class => i,
+            '*' if !in_class => i + 1,
+            _ => continue,
+        };
+        let prefix = &pattern[..end];
+        if prefix.contains(|c| !matches!(c, '*' | '?' | '/')) {
+            prefixes.push(prefix);
+        }
+    }
+    prefixes
+}
+
+/// Builds the GlobSet of the directories that can lie above a match of any of the
+/// negation patterns `negation`.
+fn build_ancestor_dir_glob_set(negation: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in negation.iter().flat_map(|p| brace_expand(p)) {
+        for prefix in ancestor_dir_patterns(&pattern) {
+            // The patterns themselves are known to be valid. A prefix that isn't was cut
+            // inside an escape sequence or a class, so it is no directory boundary.
+            if let Ok(glob) = Glob::new(prefix) {
+                builder.add(glob);
+            }
+        }
+    }
+    Ok(builder.build()?)
+}
+
+/// The compiled form of ``excluded_patterns``. A set is `None` when it has no patterns.
+#[derive(Debug, Default)]
+struct ExcludedGlobSets {
+    regular: Option<GlobSet>,
+    negation: Option<GlobSet>,
+    negation_ancestor_dirs: Option<GlobSet>,
+}
+
 /// Splits a list of patterns into regular exclusion patterns and negation (``!``-prefixed)
-/// patterns.  Returns the compiled GlobSets together with the raw negation strings so that
-/// callers can do prefix-based path ancestry checks without unpacking compiled globs.
-fn split_excluded_patterns(
-    patterns: Option<Vec<String>>,
-) -> Result<(Option<GlobSet>, Option<GlobSet>, Vec<String>)> {
+/// patterns, and compiles them.
+fn split_excluded_patterns(patterns: Option<Vec<String>>) -> Result<ExcludedGlobSets> {
     let Some(pats) = patterns else {
-        return Ok((None, None, Vec::new()));
+        return Ok(ExcludedGlobSets::default());
     };
 
     let mut regular: Vec<String> = Vec::new();
@@ -109,21 +164,21 @@ fn split_excluded_patterns(
     } else {
         Some(build_glob_set(regular)?)
     };
-    // Brace-expand the raw negation strings into their concrete alternation
-    // forms (e.g. `a/{b/c,d}/e` → [`a/b/c/e`, `a/d/e`]).  `is_dir_included`
-    // does prefix-based ancestry checks on these raw strings; without expansion
-    // an intermediate directory like `a/b` would fail `starts_with("a/{b/c,d}…")`
-    // and be pruned, never reaching the negation-exempt file.  The compiled
-    // `negation_set` is left built from the original patterns because `globset`
-    // already expands braces when matching, so file-level negation is unaffected.
-    let negation_raw: Vec<String> = negation.iter().flat_map(|p| brace_expand(p)).collect();
-    let negation_set = if negation.is_empty() {
-        None
+    // Validate the negation patterns before deriving the ancestor patterns from them.
+    let (negation_set, negation_ancestor_dirs) = if negation.is_empty() {
+        (None, None)
     } else {
-        Some(build_glob_set(negation)?)
+        (
+            Some(build_glob_set(negation.clone())?),
+            Some(build_ancestor_dir_glob_set(&negation)?),
+        )
     };
 
-    Ok((regular_set, negation_set, negation_raw))
+    Ok(ExcludedGlobSets {
+        regular: regular_set,
+        negation: negation_set,
+        negation_ancestor_dirs,
+    })
 }
 
 /// Pattern matcher that handles include and exclude patterns for files.
@@ -142,13 +197,11 @@ pub struct PatternMatcher {
     /// stored without the ``!``).  A path that matches one of these is *not* excluded
     /// even if it matches the regular exclusion patterns.
     negation_excluded_glob_set: Option<GlobSet>,
-    /// Raw (uncompiled) negation pattern strings, **brace-expanded** into their concrete
-    /// alternation forms, kept so that ``is_dir_included`` can detect directories that lie
-    /// on the path to a negation-exempt file even when the directory itself would otherwise
-    /// be pruned (e.g. ``!dir1/dir2/dir3/a.yml`` combined with ``dir1/**``).  Brace expansion
-    /// means ``!a/{b/c,d}/e`` is stored as ``["a/b/c/e", "a/d/e"]`` so the prefix-ancestry
-    /// check below sees each branch (``a/b``, ``a/d`` …) rather than the literal ``a/{b/c,d}…``.
-    negation_patterns_raw: Vec<String>,
+    /// Patterns of the directories that can lie above a match of a negation pattern, so that
+    /// ``is_dir_included`` keeps them traversable even when they would otherwise be pruned
+    /// (e.g. ``dir1`` and ``dir1/*`` for ``!dir1/*/a.yml`` combined with ``dir1/**``).
+    /// See [`ancestor_dir_patterns`].
+    negation_ancestor_dir_glob_set: Option<GlobSet>,
 }
 
 impl PatternMatcher {
@@ -161,14 +214,13 @@ impl PatternMatcher {
         excluded_patterns: Option<Vec<String>>,
     ) -> Result<Self> {
         let included_glob_set = included_patterns.map(build_glob_set).transpose()?;
-        let (excluded_glob_set, negation_excluded_glob_set, negation_patterns_raw) =
-            split_excluded_patterns(excluded_patterns)?;
+        let excluded = split_excluded_patterns(excluded_patterns)?;
 
         Ok(Self {
             included_glob_set,
-            excluded_glob_set,
-            negation_excluded_glob_set,
-            negation_patterns_raw,
+            excluded_glob_set: excluded.regular,
+            negation_excluded_glob_set: excluded.negation,
+            negation_ancestor_dir_glob_set: excluded.negation_ancestor_dirs,
         })
     }
 
@@ -193,19 +245,19 @@ impl PatternMatcher {
     /// A directory is included unless it matches an exclusion pattern *and* no negation
     /// pattern applies to it or to any file that could live inside it.
     ///
-    /// Two complementary checks are used so that both glob-style and exact-path negations
-    /// work correctly:
+    /// Two complementary checks are used:
     ///
-    /// 1. **GlobSet probe** — matches ``<dir>/__probe__`` against the compiled negation
-    ///    GlobSet.  Catches wildcard negations such as ``!**/.github/**`` that use ``**``
-    ///    to span multiple directory levels.
+    /// 1. **GlobSet probe** — matches the directory and ``<dir>/__probe__`` against the
+    ///    compiled negation GlobSet.  Catches negations that cover everything in the
+    ///    directory, such as ``!**/.github/**``.
     ///
-    /// 2. **Raw-prefix check** — scans the brace-expanded raw negation strings and returns
-    ///    ``true`` if any of them starts with ``<dir>/``.  Catches exact-path negations
-    ///    such as ``!dir1/dir2/dir3/a.yml`` where the probe alone would not help because
-    ///    the pattern contains no wildcards relative to the directory.  Brace expansion
-    ///    happens up front (see ``negation_patterns_raw``) so that comma-alternations such
-    ///    as ``!a/{b/c,d}/e`` contribute every branch to this check.
+    /// 2. **Ancestor check** — matches the directory against the directory prefixes of the
+    ///    negation patterns.  Catches negations of something deeper, such as
+    ///    ``!dir1/dir2/dir3/a.yml`` or ``!**/.github/workflows/*.yml``.
+    ///
+    /// A directory that only a leading wildcard stands for is still pruned:
+    /// ``!**/.env.example`` could match inside any directory, so traversing for it would
+    /// defeat the exclusion.
     pub fn is_dir_included(&self, path: &str) -> bool {
         if !self
             .excluded_glob_set
@@ -226,13 +278,10 @@ impl PatternMatcher {
                 return true;
             }
         }
-        // Raw-prefix check: catches exact-path negations like `!dir1/dir2/dir3/a.yml`
-        // where the parent directories would otherwise be pruned by the exclusion but
-        // need to be traversed to reach the negation-exempt file.
-        let dir_prefix = format!("{}/", path);
-        self.negation_patterns_raw
-            .iter()
-            .any(|p| p.starts_with(&dir_prefix))
+        // The directory may still lie above something a negation pattern matches.
+        self.negation_ancestor_dir_glob_set
+            .as_ref()
+            .is_some_and(|gs| gs.is_match(path))
     }
 
     /// Check if a file should be included based on both include and exclude patterns.
@@ -501,5 +550,88 @@ mod tests {
         assert!(matcher.is_dir_included("build/lib"));
         assert!(matcher.is_dir_included("build/bin"));
         assert!(!matcher.is_dir_included("build/etc"));
+    }
+
+    // --- Wildcard negation traversal tests ---
+
+    #[test]
+    fn test_ancestor_dir_patterns() {
+        assert_eq!(ancestor_dir_patterns("a/b/c.txt"), vec!["a", "a/b"]);
+        assert_eq!(ancestor_dir_patterns("a/*.txt"), vec!["a", "a/*"]);
+        assert_eq!(
+            ancestor_dir_patterns("**/.github/w[/*]/x"),
+            vec!["**/.github", "**/.github/w[/*]"]
+        );
+        // Nothing but wildcards comes before the file name.
+        assert!(ancestor_dir_patterns("**/.env").is_empty());
+        assert!(ancestor_dir_patterns("*.md").is_empty());
+    }
+
+    fn excluding(patterns: &[&str]) -> PatternMatcher {
+        let patterns = patterns.iter().map(|p| p.to_string()).collect();
+        PatternMatcher::new(None, Some(patterns)).unwrap()
+    }
+
+    /// Asserts that `file` is included and that no directory above it is pruned.
+    fn assert_reachable(matcher: &PatternMatcher, file: &str) {
+        assert!(matcher.is_file_included(file), "{file} is excluded");
+        for (i, _) in file.match_indices('/') {
+            let dir = &file[..i];
+            assert!(matcher.is_dir_included(dir), "{dir} is pruned");
+        }
+    }
+
+    #[test]
+    fn test_negation_below_wildcard_prefix_dir_traversal() {
+        let matcher = excluding(&["**/.*", "!**/.github/workflows/*.yml"]);
+        assert_reachable(&matcher, ".github/workflows/ci.yml");
+        assert_reachable(&matcher, "repo/.github/workflows/ci.yml");
+        assert!(!matcher.is_file_included(".github/CODEOWNERS"));
+        // Directories the negation doesn't name are still pruned.
+        assert!(!matcher.is_dir_included(".git"));
+        assert!(!matcher.is_dir_included(".github/actions"));
+    }
+
+    #[test]
+    fn test_negation_wildcard_component_dir_traversal() {
+        let matcher = excluding(&["build/**", "!build/*/keep/a.txt"]);
+        assert_reachable(&matcher, "build/x86/keep/a.txt");
+
+        let matcher = excluding(&["build/**", "!build/v[0-9]/a.txt"]);
+        assert_reachable(&matcher, "build/v1/a.txt");
+        assert!(!matcher.is_dir_included("build/other"));
+
+        let matcher = excluding(&["build/**", "!build/{lib*,bin}/keep/a.txt"]);
+        assert_reachable(&matcher, "build/lib64/keep/a.txt");
+        assert_reachable(&matcher, "build/bin/keep/a.txt");
+        assert!(!matcher.is_dir_included("build/etc"));
+    }
+
+    #[test]
+    fn test_negation_wildcard_spanning_dirs_traversal() {
+        // `**` spans directories, and so does `*` in globset's default syntax.
+        for negation in ["!build/**/keep.txt", "!build/*.txt"] {
+            let matcher = excluding(&["build/**", negation]);
+            assert_reachable(&matcher, "build/keep.txt");
+            assert_reachable(&matcher, "build/a/b/keep.txt");
+            assert!(!matcher.is_file_included("build/a/drop.log"));
+        }
+    }
+
+    #[test]
+    fn test_negation_naming_no_directory_keeps_pruning() {
+        // These could match a file in any directory. Traversing every excluded
+        // directory for them would defeat the exclusion.
+        for negation in ["!**/.env.example", "!**/*.md", "!*.md"] {
+            let matcher = excluding(&["**/.*", negation]);
+            assert!(!matcher.is_dir_included(".git"), "{negation}");
+        }
+    }
+
+    #[test]
+    fn test_negation_separator_in_class_is_not_a_boundary() {
+        let matcher = excluding(&["a/**", "!a/x[/*]y/b.txt"]);
+        assert_reachable(&matcher, "a/x*y/b.txt");
+        assert!(!matcher.is_dir_included("a/z"));
     }
 }
