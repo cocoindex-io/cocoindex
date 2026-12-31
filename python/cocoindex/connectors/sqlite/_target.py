@@ -106,8 +106,11 @@ class ManagedConnection:
             try:
                 yield self._conn
                 self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
+            except BaseException:
+                # Cancellation also needs cleanup, but SQLite may already have
+                # rolled back the transaction (e.g. INSERT OR ROLLBACK).
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
     @contextmanager
