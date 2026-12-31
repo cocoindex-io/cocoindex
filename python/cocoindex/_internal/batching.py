@@ -115,6 +115,18 @@ def wrap_batch_fn_sync(
     return run_with_split
 
 
+def _sub_batch_outputs(expected: int, outputs: list[Any]) -> list[Any]:
+    # Keep a private list: the body may reuse its buffer on the next call.
+    # The core sees only the total, where a short and a long half can cancel out.
+    result = list(outputs)
+    if len(result) != expected:
+        error = RuntimeError(
+            f"Batched output length mismatch: expected {expected}, got {len(result)}"
+        )
+        return [BatchItemFailure(error) for _ in range(expected)]
+    return result
+
+
 # Both drivers share this structure (see `_run_split_async` for comments):
 # the split/raise happens *outside* the `except` blocks so the consumed
 # `RetryWithSmallerBatch` signal doesn't get chained into the `__context__`
@@ -128,7 +140,9 @@ async def _run_split_async(
 ) -> list[Any]:
     root_leaf_error: BaseException | None = None
     try:
-        return await fn(inputs)
+        if is_root:
+            return await fn(inputs)
+        return _sub_batch_outputs(len(inputs), await fn(inputs))
     except RetryWithSmallerBatch as e:
         if len(inputs) > 1:
             pass  # split below
@@ -153,7 +167,8 @@ async def _run_split_async(
         _run_split_async(fn, inputs[:mid], is_root=False),
         _run_split_async(fn, inputs[mid:], is_root=False),
     )
-    return [*first, *second]
+    first.extend(second)
+    return first
 
 
 def _run_split_sync(
@@ -163,7 +178,9 @@ def _run_split_sync(
 ) -> list[Any]:
     root_leaf_error: BaseException | None = None
     try:
-        return fn(inputs)
+        if is_root:
+            return fn(inputs)
+        return _sub_batch_outputs(len(inputs), fn(inputs))
     except RetryWithSmallerBatch as e:
         if len(inputs) > 1:
             pass  # split below
@@ -180,4 +197,5 @@ def _run_split_sync(
     mid = len(inputs) // 2
     first = _run_split_sync(fn, inputs[:mid], is_root=False)
     second = _run_split_sync(fn, inputs[mid:], is_root=False)
-    return [*first, *second]
+    first.extend(second)
+    return first

@@ -1183,6 +1183,81 @@ async def test_retry_with_smaller_batch_isolates_poison_item() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other_count", [1, 2])
+async def test_retry_with_smaller_batch_checks_each_output_count(
+    other_count: int,
+) -> None:
+    """A short response must neither fail a good sibling nor mask a long one."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @coco.fn.as_async(batching=True, max_batch_size=2)
+    async def embed(inputs: list[int]) -> list[int]:
+        if inputs == [0]:
+            started.set()
+            await release.wait()
+            return inputs
+        if len(inputs) > 1:
+            raise coco.RetryWithSmallerBatch() from _BatchLimitError("too big")
+        return [] if inputs == [1] else [20] * other_count
+
+    # Hold the inline call so 1 and 2 fill a batch and run together.
+    first = asyncio.create_task(embed(0))
+    await started.wait()
+    try:
+        short, other = await asyncio.gather(embed(1), embed(2), return_exceptions=True)
+    finally:
+        release.set()
+        await first
+
+    if other_count == 1:
+        assert other == 20
+    else:
+        # The two halves add up to the right count, but both are wrong.
+        assert isinstance(other, RuntimeError)
+        assert "expected 1, got 2" in str(other)
+    assert isinstance(short, RuntimeError)
+    assert "expected 1, got 0" in str(short)
+
+
+def test_retry_with_smaller_batch_sync_keeps_valid_siblings() -> None:
+    """A wrong output count fails only the calls in that sub-batch."""
+    from cocoindex._internal.batching import BatchItemFailure, wrap_batch_fn_sync
+
+    def body(inputs: list[int]) -> list[int]:
+        if len(inputs) > 2:
+            raise coco.RetryWithSmallerBatch() from _BatchLimitError("too big")
+        if inputs == [4, 5]:
+            return [40]
+        return [x * 10 for x in inputs]
+
+    # [1, 2] succeeds, [3, 4, 5] splits again, and only [4, 5] is short.
+    outputs = wrap_batch_fn_sync(body)([1, 2, 3, 4, 5])
+    assert outputs[:3] == [10, 20, 30]
+    assert len(outputs) == 5
+    for output in outputs[3:]:
+        assert isinstance(output, BatchItemFailure)
+        assert isinstance(output.error, RuntimeError)
+        assert "expected 2, got 1" in str(output.error)
+
+
+def test_retry_with_smaller_batch_captures_each_result() -> None:
+    """The next invocation may reuse the previous invocation's output list."""
+    from cocoindex._internal.batching import wrap_batch_fn_sync
+
+    buffer: list[int] = []
+
+    def body(inputs: list[int]) -> list[int]:
+        if len(inputs) > 1:
+            raise coco.RetryWithSmallerBatch() from _BatchLimitError("too big")
+        buffer[:] = inputs
+        return buffer
+
+    assert wrap_batch_fn_sync(body)([1, 2]) == [1, 2]
+    assert buffer == [2]
+
+
+@pytest.mark.asyncio
 async def test_retry_with_smaller_batch_single_item_raises_cause() -> None:
     """At batch size 1 the wrapped original error surfaces, not the signal."""
 
