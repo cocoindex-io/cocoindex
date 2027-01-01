@@ -15,6 +15,8 @@ def test_detect_code_language_known_extensions() -> None:
     assert detect_code_language(filename="app.rs") == "rust"
     assert detect_code_language(filename="index.js") == "javascript"
     assert detect_code_language(filename="style.css") == "css"
+    assert detect_code_language(filename="style.scss") == "scss"
+    assert detect_code_language(filename="style.less") == "less"
     assert detect_code_language(filename="App.svelte") == "svelte"
     assert detect_code_language(filename="App.vue") == "vue"
     assert detect_code_language(filename="script.jl") == "julia"
@@ -594,6 +596,50 @@ def test_recursive_splitter_with_typescript() -> None:
     )
 
     assert len(chunks) >= 1
+    assert all(isinstance(c, Chunk) for c in chunks)
+
+
+def test_recursive_splitter_with_scss() -> None:
+    """Test RecursiveSplitter with SCSS syntax-aware splitting."""
+    splitter = RecursiveSplitter()
+    code = (
+        "$primary: #0d6efd;\n\n"
+        "@mixin button($bg) {\n"
+        "  background: $bg;\n"
+        "  color: white;\n"
+        "}\n\n"
+        ".card {\n"
+        "  @include button($primary);\n"
+        "  .title {\n"
+        "    color: $primary;\n"
+        "  }\n"
+        "}\n"
+    )
+    chunks = splitter.split(code, chunk_size=80, min_chunk_size=20, language="scss")
+
+    assert len(chunks) >= 2
+    assert all(isinstance(c, Chunk) for c in chunks)
+
+
+def test_recursive_splitter_with_less() -> None:
+    """Test RecursiveSplitter with Less syntax-aware splitting."""
+    splitter = RecursiveSplitter()
+    code = (
+        "@primary: #1890ff;\n\n"
+        ".button(@bg) when (@bg = #1890ff) {\n"
+        "  background: @bg;\n"
+        "  color: white;\n"
+        "}\n\n"
+        ".card {\n"
+        "  .button(@primary);\n"
+        "  .title {\n"
+        "    color: @primary;\n"
+        "  }\n"
+        "}\n"
+    )
+    chunks = splitter.split(code, chunk_size=80, min_chunk_size=20, language="less")
+
+    assert len(chunks) >= 2
     assert all(isinstance(c, Chunk) for c in chunks)
 
 

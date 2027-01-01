@@ -17,6 +17,8 @@ fn detect_code_language_known_extensions() {
         Some("javascript")
     );
     assert_eq!(detect_code_language("style.css").as_deref(), Some("css"));
+    assert_eq!(detect_code_language("style.scss").as_deref(), Some("scss"));
+    assert_eq!(detect_code_language("style.less").as_deref(), Some("less"));
     assert_eq!(
         detect_code_language("App.svelte").as_deref(),
         Some("svelte")
@@ -178,6 +180,14 @@ fn recursive_splitter_with_languages() {
         (
             "hcl",
             "terraform {\n  required_version = \">= 1.0\"\n}\n\nresource \"aws_s3_bucket\" \"example\" {\n  bucket = \"my-bucket\"\n}\n",
+        ),
+        (
+            "scss",
+            "$primary: #0d6efd;\n\n.card {\n  @include clearfix;\n  .title { color: $primary; }\n}\n",
+        ),
+        (
+            "less",
+            "@primary: #1890ff;\n\n.card {\n  .clearfix();\n  .title { color: @primary; }\n}\n",
         ),
     ];
     for (language, code) in cases {
