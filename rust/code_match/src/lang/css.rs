@@ -43,7 +43,7 @@ fn stylesheet(language: &str) -> LangConfig {
         toks.push(TokenRule::new(HexLiteral, TokKind::Str));
         // Keep a qualified variable together, as in the source leaf.
         let variable = if language == "scss" {
-            r"^(?:[A-Za-z_][A-Za-z0-9_-]*\.)?\$[A-Za-z0-9_-]+"
+            r"^(?:[_\p{XID_Start}][\p{XID_Continue}-]*\.)?\$[\p{XID_Continue}-]+"
         } else {
             r"^[A-Za-z_]+\.@[A-Za-z_-][A-Za-z0-9_-]*"
         };
@@ -130,6 +130,11 @@ mod tests {
     #[test]
     fn less_hash_lookup() {
         assert!(!matches(less(), "#abc[primary]", "a { color: #abc[primary]; }").is_empty());
+    }
+
+    #[test]
+    fn scss_unicode_variable() {
+        assert!(!matches(scss(), "color: theme.$größe", "a { color: theme.$größe; }").is_empty());
     }
 
     #[test]
