@@ -455,6 +455,8 @@ static STRUCTURAL_EXTS: LazyLock<HashMap<&'static str, &'static StructuralLangua
             ("toml", &HASH_COMMENT_GENERIC_EXT),
             ("json", &SLASH_COMMENT_GENERIC_EXT),
             ("css", &SLASH_COMMENT_GENERIC_EXT),
+            ("scss", &SLASH_COMMENT_GENERIC_EXT),
+            ("less", &SLASH_COMMENT_GENERIC_EXT),
             ("markdown", &MARKDOWN_EXT),
         ])
     });

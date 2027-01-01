@@ -146,7 +146,7 @@ static LANGUAGE_INFO_BY_NAME: LazyLock<HashMap<UniCase<String>, &'static Program
         );
         add(
             "css",
-            &[".css", ".scss"],
+            &[".css"],
             Some(TreeSitterLanguageInfo::new(tree_sitter_css::LANGUAGE, [])),
         );
         add("csv", &[".csv"], None);
@@ -315,6 +315,14 @@ static LANGUAGE_INFO_BY_NAME: LazyLock<HashMap<UniCase<String>, &'static Program
             )),
         );
         add("latex", &[".tex"], None);
+        add(
+            "less",
+            &[".less"],
+            Some(TreeSitterLanguageInfo::new(
+                tree_sitter_less::language(),
+                [],
+            )),
+        );
         add("linkerscript", &[".ld"], None);
         add("llvm", &[".ll"], None);
         add(
@@ -447,6 +455,14 @@ static LANGUAGE_INFO_BY_NAME: LazyLock<HashMap<UniCase<String>, &'static Program
             Some(TreeSitterLanguageInfo::new(tree_sitter_scala::LANGUAGE, [])),
         );
         add("scheme", &[".ss"], None);
+        add(
+            "scss",
+            &[".scss"],
+            Some(TreeSitterLanguageInfo::new(
+                tree_sitter_scss_modern::LANGUAGE,
+                [],
+            )),
+        );
         add("slang", &[".slang"], None);
         add("smali", &[".smali"], None);
         add("smithy", &[".smithy"], None);
@@ -637,11 +653,31 @@ mod tests {
         assert_eq!(detect_language("test.rs"), Some("rust"));
         assert_eq!(detect_language("main.py"), Some("python"));
         assert_eq!(detect_language("app.js"), Some("javascript"));
+        assert_eq!(detect_language("style.css"), Some("css"));
+        assert_eq!(detect_language("style.scss"), Some("scss"));
+        assert_eq!(detect_language("style.less"), Some("less"));
         assert_eq!(detect_language("App.svelte"), Some("svelte"));
         assert_eq!(detect_language("App.vue"), Some("vue"));
         assert_eq!(detect_language("script.jl"), Some("julia"));
         assert_eq!(detect_language("noextension"), None);
         assert_eq!(detect_language("unknown.xyz"), None);
+    }
+
+    #[test]
+    fn test_scss_and_less_have_treesitter() {
+        let css = get_language_info(".css").unwrap();
+        assert_eq!(css.name.as_ref(), "css");
+        assert!(css.treesitter_info.is_some());
+
+        let scss = get_language_info(".scss").unwrap();
+        assert_eq!(scss.name.as_ref(), "scss");
+        assert!(scss.treesitter_info.is_some());
+        assert!(!std::ptr::eq(css, scss));
+
+        let less = get_language_info(".less").unwrap();
+        assert_eq!(less.name.as_ref(), "less");
+        assert!(less.treesitter_info.is_some());
+        assert!(!std::ptr::eq(css, less));
     }
 
     #[test]
