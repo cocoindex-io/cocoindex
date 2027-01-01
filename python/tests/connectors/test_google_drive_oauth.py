@@ -175,12 +175,27 @@ class Flow:
     token_path: pathlib.Path
     said: list[str] = field(default_factory=list)
     opened: list[str] = field(default_factory=list)
+    pages: list[threading.Thread] = field(default_factory=list)
 
     def browser(self, url: str) -> None:
         """A browser on this host: follows the link, then the redirect to the listener."""
         self.opened.append(url)
         landing = self.google.consent(url)
-        threading.Thread(target=lambda: httpx.get(landing), daemon=True).start()
+        page = threading.Thread(target=lambda: httpx.get(landing), daemon=True)
+        self.pages.append(page)
+        page.start()
+
+    def close_browser(self) -> None:
+        """Wait until each page has loaded and ``httpx`` has logged its request.
+
+        pytest's live log takes ``sys.stdout`` away from ``capsys`` and from a
+        ``CliRunner`` while it writes a record, so a record that comes after
+        the sign-in would take what the next one prints.
+        """
+        while self.pages:
+            page = self.pages.pop()
+            page.join(timeout=10)
+            assert not page.is_alive(), "the browser still waits for its page"
 
     def sign_in(self, **overrides: object) -> str:
         return self.sign_in_with(self.client_secrets, **overrides)
@@ -196,7 +211,9 @@ class Flow:
             timeout=10,
         )
         kwargs.update(overrides)
-        return _oauth.run_sign_in(client, self.token_path, **kwargs)  # type: ignore[arg-type]
+        email = _oauth.run_sign_in(client, self.token_path, **kwargs)  # type: ignore[arg-type]
+        self.close_browser()
+        return email
 
     def account(self) -> UserAccount:
         return UserAccount(self.token_path)
@@ -645,7 +662,7 @@ def _script_sign_in(flow: Flow, monkeypatch: pytest.MonkeyPatch) -> None:
     interactive = _oauth.run_sign_in
 
     def scripted(client: pathlib.Path | None, token: pathlib.Path, **kw: object) -> str:
-        return interactive(
+        email = interactive(
             client,
             token,
             http_client=flow.http,
@@ -654,6 +671,8 @@ def _script_sign_in(flow: Flow, monkeypatch: pytest.MonkeyPatch) -> None:
             browser_available=True,
             timeout=10,
         )
+        flow.close_browser()
+        return email
 
     monkeypatch.setattr(_oauth, "run_sign_in", scripted)
 
