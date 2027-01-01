@@ -380,39 +380,4 @@ mod tests {
         let color = matches(less(), r"color: \V", src);
         assert_eq!(color.len(), 1);
     }
-
-    #[test]
-    fn scss_and_less_variable_index_terms_soundness() {
-        use crate::{Boundary, Pattern, index_terms};
-        use std::collections::HashSet;
-
-        for (cfg, pat_str, src) in [
-            (scss(), r"color: $primary", "a { color: $primary; }"),
-            (
-                scss(),
-                r"width: my-lib.$gutter",
-                "a { width: my-lib.$gutter; }",
-            ),
-            (less(), r"color: @primary", "a { color: @primary; }"),
-            (
-                less(),
-                r"width: theme.@gutter",
-                "a { width: theme.@gutter; }",
-            ),
-        ] {
-            let pat = Pattern::compile(pat_str, &cfg).unwrap();
-            assert!(!pat.matches(src).is_empty(), "`{pat_str}` must match");
-            let idx: HashSet<String> = index_terms(src, &cfg, 3).into_iter().collect();
-            for clause in pat.prefilter(3).clauses() {
-                let ok = clause.any_of.iter().any(|t| match t.boundary {
-                    Boundary::Word => idx.contains(&t.text),
-                    Boundary::Substring => idx.iter().any(|term| term.contains(&t.text)),
-                });
-                assert!(
-                    ok,
-                    "index_terms {idx:?} missed prefilter clause {clause:?} for `{pat_str}`"
-                );
-            }
-        }
-    }
 }

@@ -122,19 +122,53 @@ fn index_terms_supply_every_required_term_of_a_match() {
     // from the source's index terms (Word => token present; Substring => substring
     // of some indexed token, as an n-gram index would resolve).
     let src = "def f():\n    return process(item, \"payload data\")\n";
-    let pat = Pattern::compile(r#"process(\X, "payload data")"#, &lang::python()).unwrap();
-    assert!(!pat.matches(src).is_empty(), "sanity: pattern matches");
+    check_index(&lang::python(), r#"process(\X, "payload data")"#, src);
+}
 
-    let idx = terms(src, 3);
-    for clause in pat.prefilter(3).clauses() {
-        let ok = clause.any_of.iter().any(|t| match t.boundary {
-            Boundary::Word => idx.contains(&t.text),
-            Boundary::Substring => idx.iter().any(|term| term.contains(&t.text)),
-        });
-        assert!(
-            ok,
-            "index terms miss a required clause {clause:?} (have {idx:?})"
-        );
+#[test]
+fn stylesheet_literal_terms() {
+    for pattern in [
+        "color: $primary",
+        "width: my-lib.$gutter",
+        "color: theme.$größe",
+        "@include theme.button($red)",
+    ] {
+        check_index(&lang::scss(), pattern, &format!("a {{ {pattern}; }}"));
+    }
+    for pattern in ["color: @primary", "width: theme.@gutter"] {
+        check_index(&lang::less(), pattern, &format!("a {{ {pattern}; }}"));
+    }
+    for cfg in [lang::css(), lang::scss(), lang::less()] {
+        for pattern in [
+            "color: #0d6efd",
+            "width: 100%",
+            "font-size: 1.5em",
+            "filter: url(#fff)",
+            "filter: url(#hello-world)",
+            "background: url(//cdn-site.test/a.png)",
+        ] {
+            check_index(&cfg, pattern, &format!("a {{ {pattern}; }}"));
+        }
+        check_index(&cfg, "#hello-world", "#hello-world { color: red; }");
+    }
+}
+
+fn check_index(cfg: &cocoindex_code_match::LangConfig, pattern: &str, src: &str) {
+    let pat = Pattern::compile(pattern, cfg).unwrap();
+    assert!(!pat.matches(src).is_empty(), "{pattern}");
+    for min_len in [1, 3] {
+        let idx = index_terms(src, cfg, min_len);
+        let pf = pat.prefilter(min_len);
+        assert!(pf.might_match(src), "{pattern}");
+        for clause in pf.clauses() {
+            assert!(
+                clause.any_of.iter().any(|t| match t.boundary {
+                    Boundary::Word => idx.contains(&t.text),
+                    Boundary::Substring => idx.iter().any(|term| term.contains(&t.text)),
+                }),
+                "{pattern}: missing {clause:?} in {idx:?}"
+            );
+        }
     }
 }
 
