@@ -96,6 +96,8 @@ The `db_path` is a directory, and the state lives in an `mdb/` subdirectory insi
 
 The database only describes what CocoIndex wrote to your targets, so move it together with those targets, or make sure the app on the new machine can reach the same ones. Pairing a moved database with different, empty targets leaves CocoIndex believing data exists that does not.
 
+LMDB files are not portable between machines of different byte order or word size (for example, from a little-endian to a big-endian host), and can also depend on the OS page size. Moving between common x86-64 and arm64 Linux or macOS hosts is usually fine; if the new host opens the database with an error, move it back and rebuild state on the new host instead.
+
 Don't copy the directory while an app is running, and don't run two copies against the same targets: each would track its own view of them.
 
 ## LMDB tuning
