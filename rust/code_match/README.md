@@ -40,7 +40,7 @@ describing its literal syntax; the matcher remains language-agnostic:
 
 - **Programming:** TypeScript/TSX, JavaScript, C, C++, Python, Rust, Go, Java, C#, Ruby, PHP, Scala, Bash, SQL, Kotlin, Swift, Julia, R, Fortran, Pascal, Elm, Solidity, HCL, CMake, Nix.
 - **Data:** JSON, TOML, YAML.
-- **Markup:** HTML, CSS, XML.
+- **Markup:** HTML, CSS, SCSS, Less, XML.
 
 For data/markup, match over content with a metavar (`<p>\X</p>`, `{"key": \V}`) — literal free text in a pattern isn't supported (the flat lexer would split it).
 

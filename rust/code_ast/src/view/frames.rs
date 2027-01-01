@@ -413,4 +413,18 @@ public class ScopedType
         let src = "class Pipeline @Since(\"1.4.0\") (\n  @Since(\"1.4.0\") val uid: String) {\n  def f(): Int = 1\n}\n";
         assert_eq!(frames_at(src, "scala", "def f()"), []);
     }
+
+    #[test]
+    fn scss_and_less_nested_rules_frame() {
+        for (lang, call) in [("scss", "@include clearfix"), ("less", ".clearfix()")] {
+            let src = format!(".card {{\n  {call};\n  .title {{\n    color: red;\n  }}\n}}\n");
+            assert_eq!(
+                frames_at(&src, lang, "color: red;"),
+                [
+                    (".card {\n".to_string(), false),
+                    ("  .title {\n".to_string(), false)
+                ]
+            );
+        }
+    }
 }

@@ -228,11 +228,24 @@ pub fn index_terms(source: &str, cfg: &LangConfig, min_len: usize) -> Vec<String
 /// the caller already has the AST (e.g. a `CodeAst`) to avoid re-parsing.
 pub fn index_terms_in_tree(tree: &Tree, source: &str, min_len: usize) -> Vec<String> {
     let mut out = HashSet::new();
-    collect_index_terms(tree.root_node(), source.as_bytes(), min_len, &mut out);
+    let root = tree.root_node();
+    collect_index_terms(
+        root,
+        source.as_bytes(),
+        min_len,
+        root.kind() == "stylesheet",
+        &mut out,
+    );
     out.into_iter().collect()
 }
 
-fn collect_index_terms(node: Node, src: &[u8], min_len: usize, out: &mut HashSet<String>) {
+fn collect_index_terms(
+    node: Node,
+    src: &[u8],
+    min_len: usize,
+    stylesheet: bool,
+    out: &mut HashSet<String>,
+) {
     let kind = node.kind();
     if kind.contains("comment") {
         return; // patterns never match comment text (matcher skips them)
@@ -252,6 +265,30 @@ fn collect_index_terms(node: Node, src: &[u8], min_len: usize, out: &mut HashSet
         }
         return;
     }
+    // CSS grammars can hide the digits of a color or dimension and fuse
+    // several pattern tokens into one leaf (a URL or a qualified name).
+    // Keep the original leaf below as well as the words the pattern asks for.
+    if stylesheet
+        && node.is_named()
+        && (node.child_count() == 0
+            || matches!(kind, "color_value" | "integer_value" | "float_value")
+            || node.is_error())
+        && let Ok(text) = node.utf8_text(src)
+        // CSS recovers some URL fragments as ERROR. Never scan through comments.
+        && (!node.is_error() || text.starts_with('#') && !text.contains('/'))
+    {
+        for run in word_runs(text) {
+            keep(run, out);
+        }
+        // Unquoted URLs can contain kebab-case names between slashes or dots.
+        if kind == "plain_value" && text.contains('-') {
+            for run in text.split(|c| !is_word_char(c) && c != '-') {
+                if run.contains('-') {
+                    keep(run, out);
+                }
+            }
+        }
+    }
     if node.child_count() == 0 {
         // A named leaf that is word-shaped is an identifier (keywords are
         // anonymous; numbers start with a digit) — the source counterpart of a
@@ -269,7 +306,7 @@ fn collect_index_terms(node: Node, src: &[u8], min_len: usize, out: &mut HashSet
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_index_terms(child, src, min_len, out);
+        collect_index_terms(child, src, min_len, stylesheet, out);
     }
 }
 

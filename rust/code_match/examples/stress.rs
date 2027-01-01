@@ -35,6 +35,8 @@ fn lang_for_ext(ext: &str) -> Option<(&'static str, LangConfig)> {
         "toml" => "toml",
         "yaml" | "yml" => "yaml",
         "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
         "html" => "html",
         "sql" => "sql",
         "swift" => "swift",

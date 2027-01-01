@@ -88,6 +88,20 @@ def test_nix_structural_matching() -> None:
     assert _cap(matches[0], "VALUE") == "pkgs.callPackage ./package.nix {}"
 
 
+@pytest.mark.parametrize(
+    ("extension", "call", "variable"),
+    [(".scss", "@include clearfix", "$primary"), (".less", ".clearfix()", "@primary")],
+)
+def test_nested_stylesheet_declaration(
+    extension: str, call: str, variable: str
+) -> None:
+    src = CodeSource(
+        f".card {{ {call}; .title {{ color: {variable}; }} }}", language=extension
+    )
+    matches = match_code(r"color: \V", src)
+    assert [(m.kind, _cap(m, "V")) for m in matches] == [("declaration", variable)]
+
+
 def test_matching_unknown_language_raises() -> None:
     with pytest.raises(ValueError):
         match_code(r"\X", "x = 1", "nonsense-lang")

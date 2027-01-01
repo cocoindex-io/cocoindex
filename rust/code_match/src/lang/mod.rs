@@ -40,7 +40,7 @@ pub use c::c;
 pub use cmake::cmake;
 pub use cpp::cpp;
 pub use csharp::csharp;
-pub use css::css;
+pub use css::{css, less, scss};
 pub use elm::elm;
 pub use fortran::fortran;
 pub use go::go;
@@ -93,6 +93,7 @@ pub fn by_name(name: &str) -> Option<crate::config::LangConfig> {
         "json" => json(),
         "julia" => julia(),
         "kotlin" => kotlin(),
+        "less" => less(),
         "nix" => nix(),
         "pascal" => pascal(),
         "php" => php(),
@@ -101,6 +102,7 @@ pub fn by_name(name: &str) -> Option<crate::config::LangConfig> {
         "ruby" => ruby(),
         "rust" => rust(),
         "scala" => scala(),
+        "scss" => scss(),
         "solidity" => solidity(),
         "sql" => sql(),
         "swift" => swift(),

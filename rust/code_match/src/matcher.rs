@@ -58,6 +58,16 @@ struct Leaf {
     end_byte: usize,
 }
 
+// A child's visible leaves need not cover its text. For example, a CSS
+// color exposes just an anonymous `#` leaf for the entire `#fff` node.
+#[derive(Clone)]
+struct ChildBounds {
+    start_leaf: usize,
+    end_leaf: usize,
+    bytes: Range<usize>,
+    anonymous_leaf: bool,
+}
+
 #[derive(Clone)]
 struct Span {
     start_leaf: usize,
@@ -69,7 +79,7 @@ struct Span {
     /// `[start_leaf, end_leaf]` of each direct child that produced leaves, in
     /// order. Used only for candidates (partial child-aligned matching); empty
     /// for leaf nodes. (Carried on every span for simplicity; see §matches.)
-    child_bounds: Vec<(usize, usize)>,
+    child_bounds: Vec<ChildBounds>,
 }
 
 struct Indexed {
@@ -329,7 +339,7 @@ impl Pattern {
             // Valid stop boundaries (child-end-exclusive). `li == hi` (whole-node /
             // a leaf candidate) is always allowed by the base case, so a childless
             // candidate needs no entry here.
-            let stops: HashSet<usize> = kids.iter().map(|&(_, e)| e + 1).collect();
+            let stops: HashSet<usize> = kids.iter().map(|child| child.end_leaf + 1).collect();
 
             let mut ctx = Ctx {
                 items: &self.items,
@@ -351,13 +361,19 @@ impl Pattern {
             let starts: Vec<usize> = if kids.is_empty() {
                 vec![cand.start_leaf]
             } else {
-                kids.iter().map(|&(s, _)| s).collect()
+                kids.iter().map(|child| child.start_leaf).collect()
             };
             // child-start / child-end leaf → child index, to classify a fragment.
-            let start_idx: HashMap<usize, usize> =
-                kids.iter().enumerate().map(|(c, &(s, _))| (s, c)).collect();
-            let end_idx: HashMap<usize, usize> =
-                kids.iter().enumerate().map(|(c, &(_, e))| (e, c)).collect();
+            let start_idx: HashMap<usize, usize> = kids
+                .iter()
+                .enumerate()
+                .map(|(c, child)| (child.start_leaf, c))
+                .collect();
+            let end_idx: HashMap<usize, usize> = kids
+                .iter()
+                .enumerate()
+                .map(|(c, child)| (child.end_leaf, c))
+                .collect();
 
             // Collect the candidate's matches **leftmost-longest, non-overlapping**:
             // after a match `[a, b)` resume at `b` (skip overlapped starts). Because
@@ -386,11 +402,8 @@ impl Pattern {
                 } else if b > a {
                     let ci = start_idx[&a];
                     let cj = end_idx[&(b - 1)];
-                    let ok = cj > ci || {
-                        let (s, e) = kids[ci];
-                        s == e && idx.leaves[s].anon
-                    };
-                    ok.then(|| (idx.leaves[a].start_byte, idx.leaves[b - 1].end_byte))
+                    (cj > ci || kids[ci].anonymous_leaf)
+                        .then(|| (kids[ci].bytes.start, kids[cj].bytes.end))
                 } else {
                     // `b == a`: the pattern matched **empty** (e.g. an all-`\*` / `\?`
                     // pattern landing on a child boundary). A zero-width match isn't a
@@ -439,7 +452,12 @@ fn index_tree(root: Node, src: &[u8]) -> Indexed {
     let n = c.leaves.len();
     let mut spans_by_start: Vec<Vec<Span>> = vec![Vec::new(); n];
     for sp in &c.spans {
-        spans_by_start[sp.start_leaf].push(sp.clone());
+        // Only candidates need child boundaries. Avoid copying them into
+        // the span lookup used for literals and captures.
+        spans_by_start[sp.start_leaf].push(Span {
+            child_bounds: Vec::new(),
+            ..*sp
+        });
     }
     for v in spans_by_start.iter_mut() {
         // greedy-largest-first: by leaf extent, then by byte width — the latter
@@ -507,7 +525,7 @@ impl Collector<'_> {
         let my_id = self.next_id; // pre-order id; this node is the parent of its children
         self.next_id += 1;
         let first = self.leaves.len();
-        let mut child_bounds: Vec<(usize, usize)> = Vec::new();
+        let mut child_bounds: Vec<ChildBounds> = Vec::new();
 
         if node.child_count() == 0 {
             let text = node.utf8_text(self.src).unwrap_or("").to_string();
@@ -532,7 +550,12 @@ impl Collector<'_> {
                 // e.g. comments) for partial matching + same-level ownership
                 if self.leaves.len() > before {
                     let last = self.leaves.len() - 1;
-                    child_bounds.push((before, last));
+                    child_bounds.push(ChildBounds {
+                        start_leaf: before,
+                        end_leaf: last,
+                        bytes: ch.byte_range(),
+                        anonymous_leaf: !ch.is_named() && ch.child_count() == 0,
+                    });
                     self.cs_pairs.push((before, my_id));
                     self.ce_pairs.push((last, my_id));
                 }
@@ -1034,12 +1057,12 @@ impl<'s> Ctx<'_, 's> {
         let stops: HashSet<usize> = cand
             .child_bounds
             .iter()
-            .map(|&(_, e)| e + 1)
+            .map(|child| child.end_leaf + 1)
             .chain(std::iter::once(cand_hi))
             .collect();
         // leading-tolerance starts: the candidate's start + each child start.
         let starts: Vec<usize> = std::iter::once(cand.start_leaf)
-            .chain(cand.child_bounds.iter().map(|&(s, _)| s))
+            .chain(cand.child_bounds.iter().map(|child| child.start_leaf))
             .collect();
         let saved_stops = std::mem::replace(&mut self.stops, stops);
         let saved_tol = self.tolerant_end.replace(hi_items);

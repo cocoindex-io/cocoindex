@@ -15,6 +15,8 @@ def test_detect_code_language_known_extensions() -> None:
     assert detect_code_language(filename="app.rs") == "rust"
     assert detect_code_language(filename="index.js") == "javascript"
     assert detect_code_language(filename="style.css") == "css"
+    assert detect_code_language(filename="style.scss") == "scss"
+    assert detect_code_language(filename="style.less") == "less"
     assert detect_code_language(filename="App.svelte") == "svelte"
     assert detect_code_language(filename="App.vue") == "vue"
     assert detect_code_language(filename="script.jl") == "julia"
@@ -595,6 +597,18 @@ def test_recursive_splitter_with_typescript() -> None:
 
     assert len(chunks) >= 1
     assert all(isinstance(c, Chunk) for c in chunks)
+
+
+def test_recursive_splitter_keeps_mixin_and_rule_separate() -> None:
+    splitter = RecursiveSplitter()
+    for language, mixin, rule in [
+        ("scss", "@mixin btn($c) { color: $c; }", ".card { @include btn(red); }"),
+        ("less", ".btn(@c) { color: @c; }", ".card { .btn(red); }"),
+    ]:
+        chunks = splitter.split(
+            f"{mixin} {rule}", chunk_size=35, min_chunk_size=5, language=language
+        )
+        assert [chunk.text for chunk in chunks] == [mixin, rule]
 
 
 def test_recursive_splitter_with_json() -> None:
