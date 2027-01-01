@@ -88,30 +88,18 @@ def test_nix_structural_matching() -> None:
     assert _cap(matches[0], "VALUE") == "pkgs.callPackage ./package.nix {}"
 
 
-def test_scss_and_less_structural_matching() -> None:
-    scss_src = CodeSource(
-        "$primary: #0d6efd;\n"
-        ".card {\n"
-        "  @include clearfix;\n"
-        "  .title { color: $primary; }\n"
-        "}\n",
-        language=".scss",
+@pytest.mark.parametrize(
+    ("extension", "call", "variable"),
+    [(".scss", "@include clearfix", "$primary"), (".less", ".clearfix()", "@primary")],
+)
+def test_nested_stylesheet_declaration(
+    extension: str, call: str, variable: str
+) -> None:
+    src = CodeSource(
+        f".card {{ {call}; .title {{ color: {variable}; }} }}", language=extension
     )
-    scss_matches = match_code(r"color: \V", scss_src)
-    assert [_cap(m, "V") for m in scss_matches] == ["$primary"]
-    assert scss_matches[0].kind == "declaration"
-
-    less_src = CodeSource(
-        "@primary: #1890ff;\n"
-        ".card {\n"
-        "  .clearfix();\n"
-        "  .title { color: @primary; }\n"
-        "}\n",
-        language=".less",
-    )
-    less_matches = match_code(r"color: \V", less_src)
-    assert [_cap(m, "V") for m in less_matches] == ["@primary"]
-    assert less_matches[0].kind == "declaration"
+    matches = match_code(r"color: \V", src)
+    assert [(m.kind, _cap(m, "V")) for m in matches] == [("declaration", variable)]
 
 
 def test_matching_unknown_language_raises() -> None:

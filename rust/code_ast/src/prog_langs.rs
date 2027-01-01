@@ -664,20 +664,12 @@ mod tests {
     }
 
     #[test]
-    fn test_scss_and_less_have_treesitter() {
-        let css = get_language_info(".css").unwrap();
-        assert_eq!(css.name.as_ref(), "css");
-        assert!(css.treesitter_info.is_some());
-
-        let scss = get_language_info(".scss").unwrap();
-        assert_eq!(scss.name.as_ref(), "scss");
-        assert!(scss.treesitter_info.is_some());
-        assert!(!std::ptr::eq(css, scss));
-
-        let less = get_language_info(".less").unwrap();
-        assert_eq!(less.name.as_ref(), "less");
-        assert!(less.treesitter_info.is_some());
-        assert!(!std::ptr::eq(css, less));
+    fn test_stylesheet_grammars() {
+        for (ext, name) in [(".css", "css"), (".scss", "scss"), (".less", "less")] {
+            let info = get_language_info(ext).unwrap();
+            assert_eq!(info.name.as_ref(), name);
+            assert!(info.treesitter_info.is_some());
+        }
     }
 
     #[test]

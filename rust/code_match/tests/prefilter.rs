@@ -135,6 +135,11 @@ fn stylesheet_literal_terms() {
     ] {
         check_index(&lang::scss(), pattern, &format!("a {{ {pattern}; }}"));
     }
+    check_index(
+        &lang::scss(),
+        "#hello-world",
+        "a { filter: url(#hello-world); }",
+    );
     for pattern in ["color: @primary", "width: theme.@gutter"] {
         check_index(&lang::less(), pattern, &format!("a {{ {pattern}; }}"));
     }

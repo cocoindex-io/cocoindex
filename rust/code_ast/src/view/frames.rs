@@ -416,22 +416,15 @@ public class ScopedType
 
     #[test]
     fn scss_and_less_nested_rules_frame() {
-        let scss = ".card {\n  @include clearfix;\n  .title {\n    color: red;\n  }\n}\n";
-        assert_eq!(
-            frames_at(scss, "scss", "color: red;"),
-            [
-                (".card {\n".to_string(), false),
-                ("  .title {\n".to_string(), false),
-            ]
-        );
-
-        let less = ".card {\n  .clearfix();\n  .title {\n    color: red;\n  }\n}\n";
-        assert_eq!(
-            frames_at(less, "less", "color: red;"),
-            [
-                (".card {\n".to_string(), false),
-                ("  .title {\n".to_string(), false),
-            ]
-        );
+        for (lang, call) in [("scss", "@include clearfix"), ("less", ".clearfix()")] {
+            let src = format!(".card {{\n  {call};\n  .title {{\n    color: red;\n  }}\n}}\n");
+            assert_eq!(
+                frames_at(&src, lang, "color: red;"),
+                [
+                    (".card {\n".to_string(), false),
+                    ("  .title {\n".to_string(), false)
+                ]
+            );
+        }
     }
 }

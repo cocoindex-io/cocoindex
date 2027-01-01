@@ -599,48 +599,16 @@ def test_recursive_splitter_with_typescript() -> None:
     assert all(isinstance(c, Chunk) for c in chunks)
 
 
-def test_recursive_splitter_with_scss() -> None:
-    """Test RecursiveSplitter with SCSS syntax-aware splitting."""
+def test_recursive_splitter_keeps_mixin_and_rule_separate() -> None:
     splitter = RecursiveSplitter()
-    code = (
-        "$primary: #0d6efd;\n\n"
-        "@mixin button($bg) {\n"
-        "  background: $bg;\n"
-        "  color: white;\n"
-        "}\n\n"
-        ".card {\n"
-        "  @include button($primary);\n"
-        "  .title {\n"
-        "    color: $primary;\n"
-        "  }\n"
-        "}\n"
-    )
-    chunks = splitter.split(code, chunk_size=80, min_chunk_size=20, language="scss")
-
-    assert len(chunks) >= 2
-    assert all(isinstance(c, Chunk) for c in chunks)
-
-
-def test_recursive_splitter_with_less() -> None:
-    """Test RecursiveSplitter with Less syntax-aware splitting."""
-    splitter = RecursiveSplitter()
-    code = (
-        "@primary: #1890ff;\n\n"
-        ".button(@bg) when (@bg = #1890ff) {\n"
-        "  background: @bg;\n"
-        "  color: white;\n"
-        "}\n\n"
-        ".card {\n"
-        "  .button(@primary);\n"
-        "  .title {\n"
-        "    color: @primary;\n"
-        "  }\n"
-        "}\n"
-    )
-    chunks = splitter.split(code, chunk_size=80, min_chunk_size=20, language="less")
-
-    assert len(chunks) >= 2
-    assert all(isinstance(c, Chunk) for c in chunks)
+    for language, mixin, rule in [
+        ("scss", "@mixin btn($c) { color: $c; }", ".card { @include btn(red); }"),
+        ("less", ".btn(@c) { color: @c; }", ".card { .btn(red); }"),
+    ]:
+        chunks = splitter.split(
+            f"{mixin} {rule}", chunk_size=35, min_chunk_size=5, language=language
+        )
+        assert [chunk.text for chunk in chunks] == [mixin, rule]
 
 
 def test_recursive_splitter_with_json() -> None:
