@@ -101,6 +101,20 @@ mod tests {
     }
 
     #[test]
+    fn color_match_ranges() {
+        for cfg in [css(), scss(), less()] {
+            for (pattern, src) in [
+                ("#fff", "a { color: #fff; }"),
+                ("color: #fff", "a { color: #fff; }"),
+                ("#add", "a { filter: url(#add); }"),
+            ] {
+                let ms = matches(cfg.clone(), pattern, src);
+                assert_eq!(ms.iter().map(|m| m.text).collect::<Vec<_>>(), [pattern]);
+            }
+        }
+    }
+
+    #[test]
     fn hash_literals() {
         for cfg in [css(), scss(), less()] {
             for id in ["#add", "#face", "#bed", "#ffff", "#fffff", "#hello-world"] {
