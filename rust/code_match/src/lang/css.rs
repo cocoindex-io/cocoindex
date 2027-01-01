@@ -1,81 +1,69 @@
-//! CSS, SCSS, and Less: identifiers are kebab-case (`font-size`, `--var`,
-//! `-webkit-x`), and the grammar fuses several lexical forms into one node
-//! while hiding the lead: dimensions `10px`/`1.5em`/`100%` (leaf is just the
-//! unit) and hex colors `#fff` (leaf is just `#`) must be matched as whole
-//! nodes (Str). At-keywords (`@media`, `@mixin`, `@var`) and flags
-//! (`!important`, `!default`) are single tokens (Token).
+//! CSS, SCSS, and Less share kebab-case names, at-keywords and dimensions.
+//! A dimension or hex color must match the whole node by text: the grammar
+//! exposes just the unit of `10px` or the `#` of `#fff` as a leaf.
 use crate::config::*;
 use std::sync::LazyLock;
 
-/// Matches CSS hex colors (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) as whole
-/// nodes (`TokKind::Str`), because tree-sitter-css hides the hex digits inside
-/// `color_value` leaving only `#` as a leaf. Non-hex `#name` tokens (like `#id`,
-/// Less `#bundle.mixin()`, `#colors[key]`, or SCSS `#{...}`) return `None` and
-/// lex as `#` + identifier/punctuation so they match both `id_selector` and
-/// ungrouped `#` + `id_name` sequences.
-struct HexColorTokenizer;
+// In a preprocessor, `#name` can be two leaves, as in the Less namespace
+// `#add.paint()`. Only group a possible color. The grammar also uses
+// color_value for URL fragments like `url(#fffff)`, regardless of length.
+struct HexLiteral;
 
-impl Tokenizer for HexColorTokenizer {
+impl Tokenizer for HexLiteral {
     fn match_len(&self, input: &str) -> Option<usize> {
         let rest = input.strip_prefix('#')?;
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .unwrap_or(rest.len());
-        let body = &rest[..end];
-        (matches!(body.len(), 3 | 4 | 6 | 8) && body.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then_some(1 + end)
+        let n = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let tail = &rest[n..];
+        (n > 0
+            && !tail.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            && !tail.trim_start().starts_with(['.', '>']))
+        .then_some(n + 1)
     }
 }
 
-/// Shared tokenizer profile for CSS and its preprocessors (SCSS, Less).
-fn css_base_tokenizers() -> Vec<TokenRule> {
-    vec![
-        // kebab-case names incl. custom props `--x` and vendor `-webkit-x`.
-        regex_rule(r"^-{0,2}[A-Za-z_][A-Za-z0-9_-]*", TokKind::Token),
-        // dimensions / percentages / numbers — whole node by text.
+fn stylesheet(language: &str) -> LangConfig {
+    // SCSS can split `#hello-world` at the dash in url(). Token runs also
+    // match a single leaf, so the same pattern still matches an ID selector.
+    let name = if language == "scss" {
+        r"^(?:--?|[_\p{XID_Start}])[_\p{XID_Continue}]*"
+    } else {
+        r"^-{0,2}[A-Za-z_][A-Za-z0-9_-]*"
+    };
+    let mut toks = vec![
+        regex_rule(name, TokKind::Token),
         regex_rule(r"^(?:[0-9]|\.[0-9])[0-9A-Za-z_.%]*", TokKind::Str),
         dq_string(),
         sq_string(),
-        // hex colors `#fff` — whole node by text (leaves `#id`, `#bundle.m()`, `#{` as tokens).
-        TokenRule::new(HexColorTokenizer, TokKind::Str),
-        // at-keywords `@media`, `@import`, `@mixin`, and Less `@var` — one token.
-        // `@{` (Less interpolation) and `@@` fall through to op_tokens.
         regex_rule(r"^@[0-9A-Za-z_-]+", TokKind::Token),
-        // `!important` / `!default` / `!global` / `!optional` — one token.
         regex_rule(r"^![A-Za-z]+", TokKind::Token),
-    ]
+    ];
+    if language == "css" {
+        toks.push(regex_rule(r"^#[0-9A-Za-z_-]+", TokKind::Str));
+    } else {
+        toks.push(TokenRule::new(HexLiteral, TokKind::Str));
+        // Keep a qualified variable together, as in the source leaf.
+        let variable = if language == "scss" {
+            r"^(?:[A-Za-z_][A-Za-z0-9_-]*\.)?\$[A-Za-z0-9_-]+"
+        } else {
+            r"^[A-Za-z_]+\.@[A-Za-z_-][A-Za-z0-9_-]*"
+        };
+        toks.push(regex_rule(variable, TokKind::Token));
+    }
+    LangConfig::from_registry(language, toks)
 }
 
 pub fn css() -> LangConfig {
-    static CFG: LazyLock<LangConfig> =
-        LazyLock::new(|| LangConfig::from_registry("css", css_base_tokenizers()));
+    static CFG: LazyLock<LangConfig> = LazyLock::new(|| stylesheet("css"));
     CFG.clone()
 }
 
 pub fn scss() -> LangConfig {
-    static CFG: LazyLock<LangConfig> = LazyLock::new(|| {
-        let mut toks = css_base_tokenizers();
-        // SCSS `$var` and module-qualified `ns.$var` are single `variable` leaves.
-        // Metavariables use `\`, so `$` is ordinary source syntax.
-        toks.push(regex_rule(
-            r"^(?:[A-Za-z_][A-Za-z0-9_-]*\.)?\$[A-Za-z0-9_-]+",
-            TokKind::Token,
-        ));
-        LangConfig::from_registry("scss", toks)
-    });
+    static CFG: LazyLock<LangConfig> = LazyLock::new(|| stylesheet("scss"));
     CFG.clone()
 }
 
 pub fn less() -> LangConfig {
-    static CFG: LazyLock<LangConfig> = LazyLock::new(|| {
-        let mut toks = css_base_tokenizers();
-        // Less namespace-qualified variables `ns.@var` are single `variable` leaves.
-        toks.push(regex_rule(
-            r"^[A-Za-z_]+\.@[A-Za-z_-][A-Za-z0-9_-]*",
-            TokKind::Token,
-        ));
-        LangConfig::from_registry("less", toks)
-    });
+    static CFG: LazyLock<LangConfig> = LazyLock::new(|| stylesheet("less"));
     CFG.clone()
 }
 
@@ -109,6 +97,49 @@ mod tests {
             ("!important", "a { color: red !important; }"),
         ] {
             assert!(!matches(css(), lit, ctx).is_empty(), "CSS `{lit}`");
+        }
+    }
+
+    #[test]
+    fn hash_literals() {
+        for cfg in [css(), scss(), less()] {
+            for id in ["#add", "#face", "#bed", "#ffff", "#fffff", "#hello-world"] {
+                let src = format!("{id} {{ color: red; }}");
+                assert!(has_kind(&matches(cfg.clone(), id, &src), "id_selector"));
+            }
+            for value in ["#add", "#face", "#bed", "#ffff", "#fff", "#fffff"] {
+                let url = format!("url({value})");
+                let src = format!("a {{ filter: {url}; }}");
+                assert!(has_kind(
+                    &matches(cfg.clone(), &url, &src),
+                    "call_expression"
+                ));
+            }
+            assert!(matches(cfg.clone(), "#ffff", "#fffff {}").is_empty());
+            assert!(!matches(cfg, "url(#id)", "a { filter: url(#id); }").is_empty());
+        }
+    }
+
+    #[test]
+    fn scss_url_fragment() {
+        let src = "a { filter: url(#hello-world); }";
+        assert!(!matches(scss(), "url(#hello-world)", src).is_empty());
+        assert!(!matches(scss(), "#hello-world", src).is_empty());
+    }
+
+    #[test]
+    fn less_hash_lookup() {
+        assert!(!matches(less(), "#abc[primary]", "a { color: #abc[primary]; }").is_empty());
+    }
+
+    #[test]
+    fn less_hex_named_namespace() {
+        for call in ["#add.paint()", "#face > .paint()", "#bed.paint()"] {
+            let src = format!("a {{ {call}; }}");
+            assert!(
+                has_kind(&matches(less(), call, &src), "mixin_statement"),
+                "{call}"
+            );
         }
     }
 
