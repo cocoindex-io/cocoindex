@@ -7,10 +7,16 @@ and check the SQL it sends.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import datetime
+import json
+import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 import msgspec
+import numpy as np
 import pytest
 
 import cocoindex as coco
@@ -73,6 +79,161 @@ def test_delete_escapes_backslash_and_quote(sql_log: list[str]) -> None:
         "(`id` = 'C:\\\\temp\\\\a') OR (`id` = 'ends\\\\') OR "
         "(`id` = 'it\\'s') OR (`id` = '\\\\\\'')"
     ]
+
+
+# ============================================================
+# Row values
+# ============================================================
+
+
+@dataclasses.dataclass
+class _Requests:
+    """What the connector sends: SQL statements, and Stream Load rows."""
+
+    sql: list[str] = dataclasses.field(default_factory=list)
+    rows: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+    def take(self) -> tuple[list[str], list[dict[str, Any]]]:
+        taken = (list(self.sql), list(self.rows))
+        self.sql.clear()
+        self.rows.clear()
+        return taken
+
+
+@pytest.fixture
+def sent(monkeypatch: pytest.MonkeyPatch) -> _Requests:
+    """Records the SQL and the rows of each Stream Load body; the body must be
+    valid JSON, which has no `NaN`. Nothing reaches a server."""
+    log = _Requests()
+
+    def reject_constant(name: str) -> None:
+        raise ValueError(f"{name} is not valid JSON")
+
+    class FakeResponse:
+        status = 200
+
+        async def text(self) -> str:
+            return json.dumps({"Status": "Success"})
+
+    class FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        @contextlib.asynccontextmanager
+        async def put(
+            self, url: str, *, data: str, **kwargs: Any
+        ) -> AsyncIterator[FakeResponse]:
+            log.rows.extend(json.loads(data, parse_constant=reject_constant))
+            yield FakeResponse()
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        doris_target, "_execute_ddl_sync", lambda config, sql: log.sql.append(sql)
+    )
+    monkeypatch.setattr(aiohttp, "ClientSession", FakeSession)
+    return log
+
+
+_ROWS_DB_KEY: "coco.ContextKey[doris.ManagedConnection]" = coco.ContextKey(
+    "test_doris_offline_rows_db"
+)
+
+
+def _rows_app(
+    env: Any, schema: "doris.TableSchema[Any]", rows: list[Any]
+) -> coco.App[[], None]:
+    env.context_provider.provide(_ROWS_DB_KEY, doris.connect(_config()))
+
+    @coco.fn
+    async def main() -> None:
+        table = await doris.mount_table_target(_ROWS_DB_KEY, "docs", schema)
+        for row in rows:
+            table.declare_row(row=row)
+
+    return coco.App(coco.AppConfig(name="test_doris_offline", environment=env), main)
+
+
+@dataclasses.dataclass
+class _BlobRow:
+    id: bytes
+    body: bytes
+    score: float | None
+
+
+def test_upsert_converts_bytes_and_nan(
+    sent: _Requests, request: pytest.FixtureRequest
+) -> None:
+    """`bytes` are written as UTF-8 text and `NaN` as NULL, and an upsert
+    deletes the old row by the same key text as a delete does."""
+    env = common.create_test_env(__file__, suffix=request.node.name)
+    schema = asyncio.run(doris.TableSchema.from_class(_BlobRow, primary_key=["id"]))
+    rows = [
+        _BlobRow(id=b"it's", body="caf\u00e9".encode(), score=float("nan")),
+        _BlobRow(id=b"plain", body=b"\xff", score=0.5),
+    ]
+    app = _rows_app(env, schema, rows)
+
+    app.update_blocking()
+    sql, loaded = sent.take()
+    assert sorted(loaded, key=lambda r: r["id"]) == [
+        {"id": "it's", "body": "caf\u00e9", "score": None},
+        {"id": "plain", "body": "\ufffd", "score": 0.5},
+    ]
+    deletes = "\n".join(s for s in sql if s.startswith("DELETE"))
+    assert "(`id` = 'it\\'s')" in deletes
+    assert "(`id` = 'plain')" in deletes
+
+    # Nothing changed: nothing is written.
+    app.update_blocking()
+    assert sent.take() == ([], [])
+
+    del rows[0]
+    app.update_blocking()
+    assert sent.take() == (
+        ["DELETE FROM `testdb`.`docs` WHERE (`id` = 'it\\'s')"],
+        [],
+    )
+
+
+def test_upsert_converts_values_of_columns_without_encoder(
+    sent: _Requests, request: pytest.FixtureRequest
+) -> None:
+    """A hand-written `ColumnDef` has no encoder, so its values reach the row
+    handler as declared."""
+    env = common.create_test_env(__file__, suffix=request.node.name)
+    schema: doris.TableSchema[Any] = doris.TableSchema(
+        columns={
+            "id": doris.ColumnDef(type="VARCHAR(36)", nullable=False),
+            "day": doris.ColumnDef(type="DATE"),
+            "score": doris.ColumnDef(type="FLOAT"),
+            "scores": doris.ColumnDef(type="ARRAY<FLOAT>"),
+            "note": doris.ColumnDef(type="TEXT"),
+        },
+        primary_key=["id"],
+    )
+    key = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    row = {
+        "id": key,
+        "day": datetime.date(2026, 1, 2),
+        "score": np.float32("nan"),
+        "scores": np.array([0.5, np.nan], dtype=np.float32),
+        "note": None,
+    }
+    _rows_app(env, schema, [row]).update_blocking()
+
+    sql, loaded = sent.take()
+    assert loaded == [
+        {
+            "id": str(key),
+            "day": "2026-01-02",
+            "score": None,
+            "scores": [0.5, None],
+            "note": None,
+        }
+    ]
+    assert sql[-1] == f"DELETE FROM `testdb`.`docs` WHERE (`id` = '{key}')"
 
 
 # ============================================================

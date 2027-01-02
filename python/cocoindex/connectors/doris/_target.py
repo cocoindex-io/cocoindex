@@ -505,8 +505,8 @@ def _convert_value_for_doris(value: Any) -> Any:
         return None
     if isinstance(value, uuid.UUID):
         return str(value)
-    if isinstance(value, float) and math.isnan(value):
-        return None
+    if isinstance(value, float):
+        return None if math.isnan(value) else value
     if isinstance(value, (list, tuple)):
         return [_convert_value_for_doris(v) for v in value]
     if isinstance(value, dict):
@@ -516,7 +516,7 @@ def _convert_value_for_doris(value: Any) -> Any:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     if hasattr(value, "tolist"):
-        return value.tolist()
+        return _convert_value_for_doris(value.tolist())
     return value
 
 
@@ -917,8 +917,12 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
             upsert_keys: list[dict[str, Any]] = []
             for action in upserts:
                 assert action.value is not None
-                rows_to_load.append(action.value)
-                upsert_keys.append({col: action.value[col] for col in pk_cols})
+                row = {
+                    col: _convert_value_for_doris(value)
+                    for col, value in action.value.items()
+                }
+                rows_to_load.append(row)
+                upsert_keys.append({col: row[col] for col in pk_cols})
 
             # Delete existing rows first (DUPLICATE KEY needs delete-before-insert)
             batch_size = config.batch_size
