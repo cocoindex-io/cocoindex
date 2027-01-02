@@ -1,9 +1,10 @@
 ---
 title: "*Internal storage* configuration"
 description: >
-  CocoIndex persists target states and memo results in LMDB. The database grows
-  automatically when a write runs out of space; tune the initial map_size and
-  max_dbs via environment variables or programmatic settings for large-scale
+  CocoIndex persists target states and memo results in LMDB. Keep the database
+  for as long as its targets exist, and drop the app to start over. The database
+  grows automatically when a write runs out of space; tune the initial map_size
+  and max_dbs via environment variables or programmatic settings for large-scale
   deployments.
 ---
 import LangTabs from '../../../components/LangTabs.astro';
@@ -85,6 +86,71 @@ Only `Environment::from_registered()` reads `COCOINDEX_DB`. A plain `Environment
 ## Opening and closing the database
 
 Opening a `db_path` opens its LMDB environment, and LMDB allows one environment per path per process. Opening the same path again while the first one is still held fails. See [Closing an Environment](./multiple_environments#closing-an-environment) for when an explicit environment releases its store, and the error you get when you reopen a path too early.
+
+## Keep the database with its targets
+
+The internal database is the only record of what CocoIndex wrote to your targets. Keep it for as long as the targets exist:
+
+- Put it on storage that outlives the process, such as a mounted volume, not a container's own file system.
+- Use the same database for every run of an app. A relative path such as `./cocoindex.db` resolves against the working directory, so a run started from another directory opens a different, empty database. A run on another machine opens its own.
+
+### Starting over
+
+To build an app again from nothing, run `cocoindex drop` while the app's state is still in the database:
+
+{/* Rust: rust/cli/src/main.rs (`Command::Drop`, `--db-only`; `Command::Update`, `--reset`, `--full-reprocess`) */}
+<LangTabs>
+<Fragment slot="python">
+
+```bash
+cocoindex drop main.py
+```
+
+</Fragment>
+<Fragment slot="rust">
+
+```bash
+cocoindex drop
+```
+
+</Fragment>
+</LangTabs>
+
+[`drop`](../programming_guide/app#drop-an-app) removes what the app created in its targets (tables with their rows, directories with their files) and clears the app's state in the database. The next update builds everything again. `cocoindex update` with `--reset` drops the app and then updates it, in one command.
+
+`drop` leaves the database directory, with the state of any other app that shares it. Once you have dropped every app in it, you can delete the directory. `drop` also leaves a few things that connectors create and do not track as targets: for Postgres, the schema that holds the table and the `vector` extension.
+
+If you only want every item processed again, keep the database and run the update with [`--full-reprocess`](../programming_guide/app#updating-an-app). It ignores the memoized results and writes every target again.
+
+### When the database is lost
+
+Deleting the internal database by hand while the targets stay is not supported. The same holds for anything else that runs an app with existing targets against a database that holds no state for it: a changed database path, or a changed app name, since the database keeps each app's state under the app's name.
+
+<Lang only="rust">
+
+`cocoindex drop --db-only` has the same effect: it clears an app's state and leaves its targets. Use it only when the targets are already gone.
+
+</Lang>
+
+Without that state, CocoIndex knows nothing about the tables, rows and files of earlier runs, and treats everything your app declares as new. What the next update does is then not defined, and it differs between targets. For example, it can:
+
+- fail, because a table it tries to create already exists. Running the same update again can get past the error, but that repairs nothing: it then writes into the table, as in the next case;
+- write into the table or directory that is there. A row or file that an earlier run wrote, and that the app no longer declares, stays until you delete it: nothing records that CocoIndex wrote it. [Generated ids](../common_resources/id_generation) are generated anew, so a row can be written under a new id while its old copy stays;
+- drop the table that is there and build a new one.
+
+So an update that succeeds does not mean the target is right: it can hold rows and files that nothing tracks. The memoized results are gone as well, so every item is processed again, embedding and LLM calls included.
+
+You can tell this state by an "already exists" error for a table that your app declares, or by an update that reports every item as added when little changed.
+
+**If the old database still exists**, as after a changed path or app name, and no update has succeeded since, run the app with the old path and name again. Nothing is lost. Then delete the database directory that the mistaken run created, if it made one. Do not run `drop` with the mistaken path or name: it can remove the app's tables.
+
+**Otherwise, clear both sides and build again:**
+
+1. Run `cocoindex drop`. If an update has run since the loss, this removes the tables and directories that the app declares, with everything in them. If none has run, `drop` reports that the app has no state and changes nothing.
+2. Remove what is left of the targets yourself: drop the tables, delete the output directories.
+3. Run the update. It starts clean.
+
+Keep this order. If you remove a target by hand while the database still has state for it, the next update reports the target as unchanged and does not write it. Run the update with `--reset` to build it again.
 
 ## LMDB tuning
 

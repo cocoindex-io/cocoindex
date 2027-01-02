@@ -40,6 +40,10 @@ For per-call values that change at runtime, pass them as regular function argume
 
 CocoIndex's internal state stays consistent after a crash or `kill -9`. On the next `app.update()`, CocoIndex automatically recovers: it computes the current desired state and reconciles against all possible previous states, converging the target to the correct state. No manual cleanup is needed. See [Error Handling — Interrupted updates and recovery](./advanced_topics/exception_handlers#interrupted-updates-and-recovery) for details.
 
+### Can I delete CocoIndex's internal database to start over?
+
+Not while its targets exist. The database is the only record of what CocoIndex wrote to them. Without it, the next update treats everything as new, and what it does with the tables and files that are already there is not defined. To start over, drop the app with `cocoindex drop` first. If the database is already gone, see [When the database is lost](./advanced_topics/internal_storage#when-the-database-is-lost) for how to recover.
+
 ### Are target state writes transactional across targets?
 
 Not across targets. When a processing component finishes, CocoIndex sends all its target state changes to each target backend as a unit. All writes happen after processing completes, never partially during execution. Whether one backend applies that batch atomically is up to its connector: the [SQLite connector](./connectors/sqlite) writes a row batch in one transaction, while the [Postgres connector](./connectors/postgres#rows-child-states) commits each statement of a batch on its own. A batch may also carry the changes of several components that finish around the same time; if the backend rejects it, CocoIndex retries the changes in smaller batches per component, so one component's failure never undoes another's. But changes across *different* target backends (e.g., Postgres and local files) are not transactional with each other. See [How target states sync](./programming_guide/processing_component#how-target-states-sync) for details.
