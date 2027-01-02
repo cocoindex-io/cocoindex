@@ -397,7 +397,14 @@ class TopicStream:
                         await _process_message(message)
                     continue
 
-                message = await anext(iterator)
+                if active_next_task is not None:
+                    # Readiness won the race while this call was still waiting.
+                    # It will receive the next message, so finish it before
+                    # calling anext() again.
+                    message = await active_next_task
+                    active_next_task = None
+                else:
+                    message = await anext(iterator)
                 await _process_message(message)
         except StopAsyncIteration:
             return
