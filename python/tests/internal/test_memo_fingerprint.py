@@ -89,6 +89,32 @@ def test_nan_is_deterministic() -> None:
     )
 
 
+def test_nan_sorts_with_floats_in_sets_and_maps() -> None:
+    nan = float("nan")
+    # A set/dict mixing NaN with a float used to compare a str sort key
+    # ("nan") with a bytes key (the packed float), raising TypeError.
+    for obj in (
+        {nan, 1.0},
+        {nan: "nan", 1.0: "one"},
+        {(nan,), (1.0,)},
+        {"x": {nan, 1.0}},
+    ):
+        assert memo_fingerprint(obj) == _canonical_form_fingerprint(obj)
+
+    assert fingerprint_call(_dummy_fn, ({nan, 1.0},), {}, []) == fingerprint_call(
+        _dummy_fn, ({math.nan, 1.0},), {}, []
+    )
+    assert fingerprint_call(_dummy_fn, ({nan, 1.0},), {}, []) == fingerprint_call(
+        _dummy_fn, ({1.0, math.nan},), {}, []
+    )
+    assert fingerprint_call(
+        _dummy_fn, ({nan: "nan", 1.0: "one"},), {}, []
+    ) == fingerprint_call(_dummy_fn, ({1.0: "one", math.nan: "nan"},), {}, [])
+    assert fingerprint_call(_dummy_fn, ({nan, 1.0},), {}, []) != fingerprint_call(
+        _dummy_fn, ({2.0, 1.0},), {}, []
+    )
+
+
 def test_hook_overrides_default_behavior() -> None:
     class X:
         def __init__(self, v: object, irrelevant: object) -> None:

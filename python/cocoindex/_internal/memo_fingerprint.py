@@ -528,7 +528,10 @@ def _stable_sort_key(v: Fingerprintable) -> tuple[typing.Any, ...]:
         return (2, v)
     if isinstance(v, float):
         if math.isnan(v):
-            return (3, "nan")
+            # Keep the same tag and value type (bytes) as other floats so keys
+            # stay comparable when a container mixes NaN with a number; NaN
+            # sorts before every float deterministically.
+            return (3, b"")
         # Use IEEE-754 bytes for a deterministic ordering (including -0.0 vs 0.0).
         return (3, struct.pack("!d", v))
     if isinstance(v, str):
