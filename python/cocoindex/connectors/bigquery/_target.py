@@ -384,6 +384,13 @@ def _row_query_params(
     )
 
 
+def _encode_key(table_schema: TableSchema[Any], key: _RowKey) -> tuple[Any, ...]:
+    return tuple(
+        _encode_value(table_schema.columns[pk], value)
+        for pk, value in zip(table_schema.primary_key, key)
+    )
+
+
 def _delete_query_params(
     table_schema: TableSchema[Any], keys: Sequence[_RowKey]
 ) -> tuple[QueryParam, ...]:
@@ -505,7 +512,18 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
             self._project, self._dataset, self._table_name
         )
         upserts = [action for action in actions if action.value is not None]
-        deletes = [action for action in actions if action.value is None]
+        deletes = [
+            _encode_key(self._table_schema, action.key)
+            for action in actions
+            if action.value is None
+        ]
+        if deletes and upserts:
+            # Different row keys can encode to the same primary key, so deleting
+            # a key upserted here would remove the row just written.
+            upserted_keys = {
+                _encode_key(self._table_schema, action.key) for action in upserts
+            }
+            deletes = [key for key in deletes if key not in upserted_keys]
 
         with _connect(config) as client:
             if upserts:
@@ -528,9 +546,7 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
                 _run_query(
                     client,
                     delete_sql,
-                    _delete_query_params(
-                        self._table_schema, [action.key for action in deletes]
-                    ),
+                    _delete_query_params(self._table_schema, deletes),
                 )
 
     def reconcile(
