@@ -28,7 +28,12 @@ from ._common import FilePath, to_file_path
 def _stat_to_metadata(stat: os.stat_result) -> FileMetadata:
     """Convert an os.stat_result to FileMetadata."""
     seconds, us = divmod(stat.st_mtime_ns // 1_000, 1_000_000)
-    mtime = datetime.datetime.fromtimestamp(seconds).replace(microsecond=us)
+    # Report the instant the filesystem recorded, not a naive local wall time: the
+    # local clock repeats an hour when DST falls back, so two distinct writes could
+    # compare equal and the memo would keep the stale content.
+    mtime = datetime.datetime.fromtimestamp(seconds, tz=datetime.timezone.utc).replace(
+        microsecond=us
+    )
     return FileMetadata(size=stat.st_size, modified_time=mtime)
 
 

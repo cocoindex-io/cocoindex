@@ -16,6 +16,7 @@ import contextlib
 import itertools
 import os
 import pathlib
+import time
 from pathlib import Path, PurePath
 from unittest.mock import MagicMock
 
@@ -76,6 +77,39 @@ class TestStatToMetadata:
         meta = _stat_to_metadata(stat)
         assert meta.size == 0
         assert isinstance(meta.modified_time, datetime.datetime)
+
+    def test_mtime_is_an_instant(self) -> None:
+        mtime_ns = 1_700_000_000_123_456_789
+        stat = self._make_stat(size=0, mtime_ns=mtime_ns)
+        meta = _stat_to_metadata(stat)
+        assert isinstance(meta.modified_time, datetime.datetime)
+        assert meta.modified_time.tzinfo is not None
+        assert meta.modified_time.utcoffset() == datetime.timedelta(0)
+        assert meta.modified_time.timestamp() == pytest.approx(
+            mtime_ns / 1_000_000_000, abs=1e-6
+        )
+
+    @pytest.mark.skipif(
+        not hasattr(time, "tzset"), reason="requires time.tzset() (POSIX)"
+    )
+    def test_two_instants_in_the_repeated_hour_differ(self) -> None:
+        # 2025-11-02T05:30:00Z and 06:30:00Z both render as 01:30 local time in
+        # America/New_York, where the clock falls back at 06:00Z.
+        first_ns = 1_762_061_400_000_000_000
+        second_ns = 1_762_065_000_000_000_000
+        saved_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        try:
+            first = _stat_to_metadata(self._make_stat(size=0, mtime_ns=first_ns))
+            second = _stat_to_metadata(self._make_stat(size=0, mtime_ns=second_ns))
+        finally:
+            if saved_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = saved_tz
+            time.tzset()
+        assert first.modified_time != second.modified_time
 
     def test_real_stat(self, tmp_path: Path) -> None:
         f = tmp_path / "sample.txt"
