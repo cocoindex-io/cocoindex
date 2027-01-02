@@ -71,6 +71,8 @@ _DEFAULT_VERSION_PRUNE_AGE = _datetime.timedelta(days=7)
 _VERSION_PRUNE_MARGIN = _datetime.timedelta(days=1)
 _MUTATED_ROWS_BETWEEN_STATS_CHECKS = 25
 _MIN_MUTATED_ROWS_BETWEEN_OPTIMIZE_ATTEMPTS = 1_000
+# Bounds the size of a delete filter while keeping the commits of a large delete few.
+_DELETE_KEYS_PER_FILTER = 1_000
 
 # Type aliases
 _RowKey = tuple[Any, ...]  # Primary key values as tuple
@@ -255,7 +257,7 @@ class TableSchema(Generic[RowT]):
                 raise ValueError(
                     f"Primary key column '{pk}' not found in columns: {list(self.columns.keys())}"
                 )
-            _pk_condition(pk, self.columns[pk])
+            _pk_column(pk, self.columns[pk])
 
     @classmethod
     async def from_class(
@@ -395,8 +397,15 @@ def _sql_literal_renderer(pa_type: pa.DataType) -> Callable[[Any], str] | None:
     return None
 
 
-def _pk_condition(name: str, column: ColumnDef) -> Callable[[Any], str]:
-    """Return a function that renders the delete filter condition ``name = value``.
+class _PkColumn(NamedTuple):
+    """How a primary key column and its values are written in a delete filter."""
+
+    quoted_name: str
+    render_literal: Callable[[Any], str]
+
+
+def _pk_column(name: str, column: ColumnDef) -> _PkColumn:
+    """Return how to write a primary key column in a delete filter.
 
     Raises ValueError if the column's name or type can't be expressed in a filter.
     """
@@ -412,8 +421,38 @@ def _pk_condition(name: str, column: ColumnDef) -> Callable[[Any], str]:
             "float32, float64 and decimal."
         )
     # Backticks keep the name's case and allow any character other than '`'.
-    quoted_name = f"`{name}`"
-    return lambda value: f"{quoted_name} = {render_literal(value)}"
+    return _PkColumn(f"`{name}`", render_literal)
+
+
+def _any_of(conditions: Sequence[str]) -> str:
+    """Join conditions with ``OR``, nested as a balanced tree.
+
+    A flat chain of 1,000 ``OR``s crashes the process on lancedb 0.34, whose
+    recursion is as deep as the chain is long.
+    """
+    if len(conditions) == 1:
+        return conditions[0]
+    mid = len(conditions) // 2
+    return f"({_any_of(conditions[:mid])} OR {_any_of(conditions[mid:])})"
+
+
+def _delete_filter(pk_columns: Sequence[_PkColumn], keys: Sequence[_RowKey]) -> str:
+    """Return the filter that matches the rows with any of ``keys``.
+
+    ``pk IN (..)`` for a single-column key, an ``OR`` of per-key ``AND``s for a
+    composite one.
+    """
+    if len(pk_columns) == 1:
+        quoted_name, render_literal = pk_columns[0]
+        return f"{quoted_name} IN ({', '.join(render_literal(k) for (k,) in keys)})"
+    conditions = [
+        " AND ".join(
+            f"{col.quoted_name} = {col.render_literal(value)}"
+            for col, value in zip(pk_columns, key, strict=True)
+        )
+        for key in keys
+    ]
+    return _any_of([f"({condition})" for condition in conditions])
 
 
 async def _drop_index_if_exists(
@@ -487,7 +526,7 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
     _stats_checked_once: bool
     _sink: coco.TargetActionSink[_RowAction]
     _null_backfilled_columns: frozenset[str]
-    _pk_conditions: list[Callable[[Any], str]]
+    _pk_columns: list[_PkColumn]
 
     def __init__(
         self,
@@ -506,9 +545,8 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
         self._stats_checked_once = False
         self._sink = coco.TargetActionSink.from_async_fn(self._apply_actions)
         self._null_backfilled_columns = frozenset(null_backfilled_columns)
-        self._pk_conditions = [
-            _pk_condition(pk, table_schema.columns[pk])
-            for pk in table_schema.primary_key
+        self._pk_columns = [
+            _pk_column(pk, table_schema.columns[pk]) for pk in table_schema.primary_key
         ]
 
     async def _apply_actions(
@@ -722,13 +760,16 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
         table: lancedb.table.AsyncTable,
         deletes: list[_RowAction],
     ) -> None:
-        """Execute delete operations using LanceDB's delete."""
-        for action in deletes:
-            condition = " AND ".join(
-                pk_condition(pk_value)
-                for pk_condition, pk_value in zip(self._pk_conditions, action.key)
+        """Execute delete operations using LanceDB's delete.
+
+        Each ``table.delete`` is a commit that adds a table version, so rows are
+        deleted by the chunk rather than one at a time.
+        """
+        for i in range(0, len(deletes), _DELETE_KEYS_PER_FILTER):
+            chunk = deletes[i : i + _DELETE_KEYS_PER_FILTER]
+            await table.delete(
+                _delete_filter(self._pk_columns, [action.key for action in chunk])
             )
-            await table.delete(condition)
 
     def _build_pyarrow_schema(self) -> pa.Schema:
         """Build PyArrow schema from table schema."""
