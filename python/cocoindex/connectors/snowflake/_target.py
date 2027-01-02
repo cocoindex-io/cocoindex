@@ -323,13 +323,6 @@ def _encode_value(col: ColumnDef, value: Any) -> Any:
     return value
 
 
-def _encode_row(table_schema: TableSchema[Any], row: _RowValue) -> tuple[Any, ...]:
-    return tuple(
-        _encode_value(col, row.get(col_name))
-        for col_name, col in table_schema.columns.items()
-    )
-
-
 @contextmanager
 def _connect(config: ConnectionConfig) -> Iterator[Any]:
     try:
@@ -411,8 +404,13 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
                     merge_sql = _merge_sql(qualified_name, self._table_schema)
                     for action in upserts:
                         assert action.value is not None
+                        # Values are already encoded by TableTarget.
                         cursor.execute(
-                            merge_sql, _encode_row(self._table_schema, action.value)
+                            merge_sql,
+                            tuple(
+                                action.value.get(col_name)
+                                for col_name in self._table_schema.columns
+                            ),
                         )
 
                 if deletes:

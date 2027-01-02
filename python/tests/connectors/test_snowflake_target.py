@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import decimal
+import json
 import os
 import uuid
 from typing import Annotated, Any, cast
@@ -15,6 +16,10 @@ import cocoindex as coco
 from cocoindex.connectorkits import target
 from cocoindex.connectors import snowflake
 from cocoindex.connectors.snowflake import _target
+
+from tests import common
+
+coco_env = common.create_test_env(__file__)
 
 SNOWFLAKE_DB = coco.ContextKey[snowflake.ConnectionConfig]("snowflake_test_db")
 
@@ -41,6 +46,14 @@ class TypedRow:
 class OverrideRow:
     id: Annotated[int, snowflake.SnowflakeType("NUMBER(38, 0)")]
     vector: Annotated[list[float], snowflake.SnowflakeType("ARRAY")]
+
+
+@dataclasses.dataclass
+class EncodedRow:
+    id: uuid.UUID
+    elapsed: datetime.timedelta
+    label: Annotated[str, snowflake.SnowflakeType("VARCHAR", encoder=json.dumps)]
+    payload: dict[str, object]
 
 
 class FakeCursor:
@@ -247,18 +260,50 @@ def test_delete_sql_supports_single_and_composite_primary_keys() -> None:
     )
 
 
-def test_encode_row_serializes_variant_deterministically() -> None:
-    schema = snowflake.TableSchema(
-        columns={
-            "id": snowflake.ColumnDef(type="NUMBER", nullable=False),
-            "payload": snowflake.ColumnDef(type="VARIANT", use_parse_json=True),
-        },
-        primary_key=["id"],
+def test_encode_value_serializes_variant_deterministically() -> None:
+    col = snowflake.ColumnDef(type="VARIANT", use_parse_json=True)
+
+    assert _target._encode_value(col, {"b": 2, "a": [1]}) == '{"a":[1],"b":2}'
+
+
+def test_declared_row_is_encoded_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = FakeConnection()
+    monkeypatch.setattr(_target, "_connect", lambda config: FakeConnectionContext(conn))
+    coco_env.context_provider.provide(SNOWFLAKE_DB, _connection_config())
+    row_id = uuid.uuid4()
+    rows = [
+        EncodedRow(
+            id=row_id,
+            elapsed=datetime.timedelta(seconds=90),
+            label="a",
+            payload={"b": 2},
+        )
+    ]
+
+    async def declare_rows() -> None:
+        table = await snowflake.mount_table_target(
+            SNOWFLAKE_DB,
+            "events",
+            await snowflake.TableSchema.from_class(EncodedRow, primary_key=["id"]),
+        )
+        for row in rows:
+            table.declare_row(row=row)
+
+    app = coco.App(
+        coco.AppConfig(name="test_declared_row_is_encoded_once", environment=coco_env),
+        declare_rows,
     )
 
-    assert _target._encode_row(schema, {"id": 1, "payload": {"b": 2, "a": [1]}}) == (
-        1,
-        '{"a":[1],"b":2}',
+    app.update_blocking()
+    sql, params = conn.cursor_obj.calls[-1]
+    assert sql.startswith('MERGE INTO "events"')
+    assert params == (str(row_id), 90.0, '"a"', '{"b":2}')
+
+    rows.clear()
+    app.update_blocking()
+    assert conn.cursor_obj.calls[-1] == (
+        'DELETE FROM "events" WHERE "id" IN (%s)',
+        (str(row_id),),
     )
 
 
@@ -284,7 +329,7 @@ def test_row_handler_executes_merge_and_delete(monkeypatch: pytest.MonkeyPatch) 
     handler._apply_actions(
         cast(Any, FakeContextProvider(_connection_config())),
         [
-            _target._RowAction(key=(1,), value={"id": 1, "payload": {"b": 2}}),
+            _target._RowAction(key=(1,), value={"id": 1, "payload": '{"b":2}'}),
             _target._RowAction(key=(2,), value=None),
         ],
     )
@@ -412,10 +457,10 @@ def test_live_snowflake_upsert_and_delete() -> None:
         )._apply_actions(
             ctx,
             [
-                _target._RowAction(key=(1,), value={"id": 1, "payload": {"v": "one"}}),
-                _target._RowAction(key=(2,), value={"id": 2, "payload": {"v": "two"}}),
+                _target._RowAction(key=(1,), value={"id": 1, "payload": '{"v":"one"}'}),
+                _target._RowAction(key=(2,), value={"id": 2, "payload": '{"v":"two"}'}),
                 _target._RowAction(
-                    key=(1,), value={"id": 1, "payload": {"v": "one-updated"}}
+                    key=(1,), value={"id": 1, "payload": '{"v":"one-updated"}'}
                 ),
                 _target._RowAction(key=(2,), value=None),
             ],
