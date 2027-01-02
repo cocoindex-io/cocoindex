@@ -18,6 +18,8 @@ The `cocoindex::ops::api` module calls hosted models over an OpenAI-compatible H
 
 Each client defaults to the OpenAI base URL (`https://api.openai.com/v1`) and reads the API key from the `OPENAI_API_KEY` environment variable. Point a client at any compatible endpoint (OpenAI, Together, vLLM, Ollama, ...) with `with_base_url`, and give the model name that endpoint expects, with no provider prefix.
 
+For instance, `ApiChatClient::new("deepseek/deepseek-v3.2").with_base_url("https://api.martllm.com/v1")` sends chat requests to [MartLLM](https://martllm.com), with the MartLLM key passed through `with_api_key`.
+
 {/* Rust: rust/sdk/cocoindex/tests/ops_api.rs */}
 ```rust
 use cocoindex::ops::api::{ApiChatClient, ApiEmbedder, ApiTranscriber, ChatMessage, LlmPairResolver};
