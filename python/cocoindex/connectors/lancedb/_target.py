@@ -708,10 +708,23 @@ class _RowHandler(coco.TargetHandler[_RowValue, _RowFingerprint]):
         # Primary key columns are used for matching
         pk_columns = self._table_schema.primary_key
 
-        # Build merge_insert: match on primary key, update all on match, insert if not matched
+        # Only rewrite a matched row when something in it changed.
+        value_columns = [
+            name for name in self._table_schema.columns if name not in pk_columns
+        ]
+        changed = (
+            " OR ".join(
+                f"(target.`{name}` IS DISTINCT FROM source.`{name}`)"
+                for name in value_columns
+            )
+            if value_columns and not any("`" in name for name in value_columns)
+            else None
+        )
+
+        # Build merge_insert: match on primary key, update changed rows, insert new ones
         builder = (
             table.merge_insert(pk_columns[0] if len(pk_columns) == 1 else pk_columns)
-            .when_matched_update_all()
+            .when_matched_update_all(where=changed)
             .when_not_matched_insert_all()
         )
 
