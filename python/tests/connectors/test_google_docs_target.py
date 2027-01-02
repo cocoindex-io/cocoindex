@@ -17,6 +17,7 @@ with ``suggestedInsertionIds`` as Docs reports it to an editor, until accepted.
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import logging
 import os
@@ -1388,8 +1389,16 @@ def test_random_successive_versions_leave_exactly_the_declared_doc(
 # --- reading back a person's edits --------------------------------------------------
 
 
+_read_numbers = itertools.count(1)
+
+
 def _read(setup: Setup, last_declared: str) -> google_docs.DocEdits | None:
-    """``read_doc_edits`` run in a component of its own app, as a flow would."""
+    """``read_doc_edits`` run in a component of its own app, as a flow would.
+
+    Each read has an app name of its own: the worker thread that read the doc
+    can hold the run's context, and with it the app's name, for a moment after
+    the update has returned.
+    """
     out: dict[str, google_docs.DocEdits | None] = {}
 
     @coco.fn
@@ -1400,7 +1409,8 @@ def _read(setup: Setup, last_declared: str) -> google_docs.DocEdits | None:
 
     setup.google.calls.clear()
     coco.App(
-        coco.AppConfig(name="read_back", environment=coco_env), main
+        coco.AppConfig(name=f"read_back_{next(_read_numbers)}", environment=coco_env),
+        main,
     ).update_blocking()
     return out["read"]
 
