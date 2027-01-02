@@ -284,13 +284,27 @@ fn fmt_path_part(key: &StableKey, f: &mut std::fmt::Formatter<'_>) -> std::fmt::
     }
 }
 
-/// A symbol that a path writes as `@name`: printable ASCII with none of the
-/// characters that end a key or start a quote.
+/// A symbol that a path writes as `@name`: printable ASCII or letters and
+/// digits in any script, with none of the characters that end a key or start
+/// a quote. Symbols come from Python identifiers (`mount(fn)` uses
+/// `fn.__name__`), which may be non-ASCII; none of the delimiters is
+/// alphanumeric, so the grammar stays unambiguous.
 fn is_bare_symbol(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('"')
-        && s.chars()
-            .all(|c| c.is_ascii_graphic() && !matches!(c, '/' | ',' | '[' | ']' | '\\'))
+        && s.chars().all(|c| {
+            (c.is_ascii_graphic() || c.is_alphanumeric())
+                && !matches!(c, '/' | ',' | '[' | ']' | '\\')
+        })
+}
+
+/// One key as a path writes it (see [`fmt_path_part`]).
+struct PathPart<'a>(&'a StableKey);
+
+impl std::fmt::Display for PathPart<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_path_part(self.0, f)
+    }
 }
 
 impl<'a> From<&'a [StableKey]> for StablePathRef<'a> {
@@ -494,9 +508,13 @@ impl<'t> KeyParser<'t> {
                         } else if let Ok(u) = uuid::Uuid::parse_str(token) {
                             Ok(StableKey::Uuid(u))
                         } else {
+                            // Spell both suggestions the way a path prints
+                            // them, so each one parses whatever the token holds.
                             Err(self.error(&format!(
-                                "`{token}` is not a key (quote a string, as in `\"{token}\"`, \
-                                 and write a symbol as `@{token}`)"
+                                "`{token}` is not a key (quote a string, as in `{}`, \
+                                 and write a symbol as `{}`)",
+                                PathPart(&StableKey::Str(Arc::from(token))),
+                                PathPart(&StableKey::Symbol(Arc::from(token))),
                             )))
                         }
                     }
@@ -693,6 +711,144 @@ mod tests {
             "/1/",
         ] {
             assert!(StablePath::from_str(text).is_err(), "{text}");
+        }
+    }
+
+    /// One key of every `StableKey` variant, including cross-type twins whose
+    /// *values* spell another variant's rendering.
+    fn representative_keys() -> Vec<StableKey> {
+        let uuid = uuid::Uuid::from_bytes([3u8; 16]);
+        let fp = utils::fingerprint::Fingerprint([7u8; 16]);
+        vec![
+            StableKey::Null,
+            StableKey::Bool(true),
+            StableKey::Bool(false),
+            StableKey::Int(0),
+            StableKey::Int(13),
+            StableKey::Int(-42),
+            StableKey::Int(i64::MIN),
+            StableKey::Int(i64::MAX),
+            StableKey::Str(Arc::from("rfc8259.md")),
+            // Strings that would break a naive split on '/' or on quotes.
+            StableKey::Str(Arc::from("a/b/c")),
+            StableKey::Str(Arc::from("with \"quotes\" and \\ backslash")),
+            StableKey::Str(Arc::from("nul\0and\ttabs\n")),
+            StableKey::Str(Arc::from("café ☕")),
+            StableKey::Str(Arc::from("")),
+            // Strings whose text is exactly some other variant's rendering.
+            StableKey::Str(Arc::from("null")),
+            StableKey::Str(Arc::from("true")),
+            StableKey::Str(Arc::from("13")),
+            StableKey::Str(Arc::from("@process_files")),
+            StableKey::Str(Arc::from("[13,null]")),
+            StableKey::Str(Arc::from(fp.to_string())),
+            StableKey::Str(Arc::from(uuid.to_string())),
+            StableKey::Bytes(Arc::from(&b"bytes\x00with\x01escapes/and\"quote"[..])),
+            // Bytes whose text is a string key's rendering.
+            StableKey::Bytes(Arc::from(&b"13"[..])),
+            StableKey::Bytes(Arc::from(&b""[..])),
+            StableKey::Uuid(uuid),
+            StableKey::Fingerprint(fp),
+            StableKey::Symbol(Arc::from("process_files")),
+            // Symbols whose name is another variant's rendering.
+            StableKey::Symbol(Arc::from("null")),
+            StableKey::Symbol(Arc::from("true")),
+            StableKey::Symbol(Arc::from("13")),
+            StableKey::Symbol(Arc::from("\"quoted\"")),
+            // Symbols carrying '/' must stay one part.
+            StableKey::Symbol(Arc::from("cocoindex/mount_target")),
+            // Python identifiers can be non-ASCII.
+            StableKey::Symbol(Arc::from("处理")),
+            StableKey::Symbol(Arc::from("")),
+            StableKey::Array(Arc::from([])),
+            StableKey::Array(Arc::from([
+                StableKey::Int(13),
+                StableKey::Str(Arc::from("a,b]c/d")),
+                StableKey::Symbol(Arc::from("sys/state")),
+                StableKey::Array(Arc::from([
+                    StableKey::Null,
+                    StableKey::Bytes(Arc::from(&b"\0"[..])),
+                ])),
+            ])),
+            // An array whose rendering a naive parser could confuse with the
+            // single string key that spells the same text.
+            StableKey::Array(Arc::from([StableKey::Int(13), StableKey::Null])),
+        ]
+    }
+
+    /// No two distinct keys may render to the same path text; otherwise a
+    /// printed path can't be read back unambiguously, whatever the parser does.
+    #[test]
+    fn path_part_renderings_do_not_collide() {
+        let mut seen: std::collections::HashMap<String, StableKey> = Default::default();
+        for key in representative_keys() {
+            let rendered = StablePath(Arc::from(vec![key.clone()])).to_string();
+            if let Some(other) = seen.insert(rendered.clone(), key.clone()) {
+                panic!("{other:?} and {key:?} both render as {rendered}");
+            }
+        }
+    }
+
+    /// Every key, alone and all together, parses back from its rendering.
+    #[test]
+    fn every_key_parses_back_from_its_display() {
+        use std::str::FromStr;
+        let keys = representative_keys();
+        for key in &keys {
+            let path = StablePath(Arc::from(vec![key.clone()]));
+            let text = path.to_string();
+            let parsed = StablePath::from_str(&text)
+                .unwrap_or_else(|e| panic!("parse {text:?} failed: {e}"));
+            assert_eq!(parsed, path, "{text}");
+        }
+        let path = StablePath(Arc::from(keys));
+        assert_eq!(StablePath::from_str(&path.to_string()).unwrap(), path);
+    }
+
+    /// Non-ASCII identifiers print as bare symbols, and characters that aren't
+    /// letters or digits still get quoted.
+    #[test]
+    fn non_ascii_symbol_names_print_bare() {
+        use std::str::FromStr;
+        let bare = StablePath(Arc::from(vec![StableKey::Symbol(Arc::from("处理"))]));
+        assert_eq!(bare.to_string(), "/@处理");
+        assert_eq!(StablePath::from_str("/@处理").unwrap(), bare);
+
+        for name in ["处 理", "a\u{3000}b", "x\u{200d}y"] {
+            let key = StableKey::Symbol(Arc::from(name));
+            let text = StablePath(Arc::from(vec![key.clone()])).to_string();
+            assert!(
+                text.starts_with("/@\""),
+                "{name:?} should be quoted: {text}"
+            );
+            assert_eq!(
+                StablePath::from_str(&text).unwrap(),
+                StablePath(Arc::from(vec![key]))
+            );
+        }
+    }
+
+    /// The parse error suggests a string and a symbol spelling of the token,
+    /// and each suggestion parses to that key, whatever the token holds.
+    #[test]
+    fn parse_error_hints_are_valid_input() {
+        use std::str::FromStr;
+        for token in ["process_files", "my file.md", "a\"b", "处理"] {
+            let err = StablePath::from_str(&format!("/{token}"))
+                .unwrap_err()
+                .to_string();
+            for key in [
+                StableKey::Str(Arc::from(token)),
+                StableKey::Symbol(Arc::from(token)),
+            ] {
+                let hint = PathPart(&key).to_string();
+                assert!(err.contains(&format!("`{hint}`")), "{hint} not in: {err}");
+                assert_eq!(
+                    StablePath::from_str(&format!("/{hint}")).unwrap(),
+                    StablePath(Arc::from(vec![key])),
+                    "suggested {hint} doesn't parse back"
+                );
+            }
         }
     }
     use super::*;
