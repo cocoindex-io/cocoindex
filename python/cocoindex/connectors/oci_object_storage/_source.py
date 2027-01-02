@@ -145,7 +145,7 @@ class OCIFile(file.FileLike[str]):
     """An OCI Object Storage object exposed as a :class:`FileLike`.
 
     Calls into the (synchronous) ``oci`` SDK are wrapped with
-    :func:`asyncio.to_thread`. Metadata (size, modified time, ETag) is fetched
+    :func:`asyncio.to_thread`. Metadata (size, modified time, fingerprint) is fetched
     lazily via ``head_object`` and cached per-instance.
 
     ``exists()`` is the recommended way to probe presence in the live-event
@@ -224,6 +224,19 @@ class OCIFile(file.FileLike[str]):
         return self._exists
 
 
+def _content_fingerprint(md5: Any, etag: Any) -> bytes | None:
+    """Prefer the MD5, falling back to the ETag (a multipart upload has no MD5).
+
+    ``head_object`` and ListObjects metadata must both use this: a live event
+    probes an object the scan listed, and a fingerprint that differs between the
+    two makes the unchanged object look modified.
+    """
+    for value in (md5, etag):
+        if isinstance(value, str) and value:
+            return value.encode("utf-8")
+    return None
+
+
 def _metadata_from_head(headers: Any) -> file.FileMetadata:
     """Map OCI head_object response headers to :class:`FileMetadata`."""
     from email.utils import parsedate_to_datetime
@@ -231,27 +244,23 @@ def _metadata_from_head(headers: Any) -> file.FileMetadata:
     size = int(headers["content-length"])
     last_modified_str = headers["last-modified"]
     modified_time = parsedate_to_datetime(last_modified_str)
-    etag = headers.get("etag")
-    fingerprint = etag.encode("utf-8") if isinstance(etag, str) else None
     return file.FileMetadata(
         size=size,
         modified_time=modified_time,
-        content_fingerprint=fingerprint,
+        content_fingerprint=_content_fingerprint(
+            headers.get("content-md5"), headers.get("etag")
+        ),
     )
 
 
 def _metadata_from_summary(summary: Any) -> file.FileMetadata:
     """Map an OCI ListObjects entry to :class:`FileMetadata`."""
-    fingerprint: bytes | None = None
-    md5 = getattr(summary, "md5", None)
-    if isinstance(md5, str) and md5:
-        fingerprint = md5.encode("utf-8")
-    elif isinstance(md5, (bytes, bytearray)) and md5:
-        fingerprint = bytes(md5)
     return file.FileMetadata(
         size=int(summary.size),
         modified_time=summary.time_modified,
-        content_fingerprint=fingerprint,
+        content_fingerprint=_content_fingerprint(
+            getattr(summary, "md5", None), getattr(summary, "etag", None)
+        ),
     )
 
 
