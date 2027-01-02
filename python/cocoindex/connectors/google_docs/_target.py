@@ -264,6 +264,8 @@ class _Google:
                     fields="nextPageToken, files(id, createdTime, appProperties)",
                     pageSize=100,
                     pageToken=page_token,
+                    includeItemsFromAllDrives=True,
+                    supportsAllDrives=True,
                 )
             )
             files.extend(response.get("files", []))
@@ -311,7 +313,10 @@ class _Google:
             properties[_STAMP_PROPERTY] = stamp.encode()
         _execute(
             self._drive.files().update(
-                fileId=doc_id, body={"appProperties": properties}, fields="id"
+                fileId=doc_id,
+                body={"appProperties": properties},
+                fields="id",
+                supportsAllDrives=True,
             )
         )
 
